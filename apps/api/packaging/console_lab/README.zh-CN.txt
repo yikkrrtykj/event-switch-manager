@@ -1,4 +1,4 @@
-Event Switch Manager — Windows Console Lab Runner（R92）
+Event Switch Manager — Windows Console Lab Runner（R93）
 =========================================================
 
 默认双击：
@@ -17,6 +17,24 @@ CLI 诊断使用独立 console 入口：
 
   EventSwitchManager-ConsoleLab.exe      windowed GUI
   EventSwitchManager-ConsoleLab-CLI.exe  console diagnostics
+
+--- R93 Initial Terminal Synchronization ---
+
+初始接收阶段与命令响应阶段分离：
+
+- 没有发送任何凭据、查询或 CR 前，先进行有界初始终端同步。
+- 可识别独立 EXEC Prompt、同身份同模式重复 Prompt、Prompt 命令行回显、
+  已精确分类的 Cisco Unknown command / Incomplete command / Invalid input /
+  Ambiguous command，以及 R92 startup readiness。
+- 历史命令回显或已知错误只能形成“待人工确认同步候选”，绝不会自动进入查询。
+- 未知输出、不完整命令尾、不同 Prompt identity/mode、config、ROMMON、
+  setup、认证冲突继续 fail-closed。
+- 操作者必须独立确认当前是空命令行、安全非生产设备；确认后最多发送一次 CR，
+  且必须收到新的、同 identity/mode 的可靠 Prompt 才能进入认证或查询。
+- 不自动重连、不自动重发、不自动清除未提交命令、不重放历史命令。
+- 进入可靠会话后恢复严格命令响应规则；历史同步规则不会用于查询、认证或配置。
+- 同步诊断只记录状态、匿名 identity、mode、计数、chunk 数/字节、相对到达时间、
+  已知错误类别和回显标记，不保存完整 terminal transcript。
 
 --- R92 Cisco startup readiness ---
 

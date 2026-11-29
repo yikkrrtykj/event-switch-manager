@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 
@@ -732,10 +733,20 @@ def test_failed_cleanup_can_be_retried_after_transport_recovers() -> None:
 
 
 class _ReadAndCloseFailure(_ScriptedTransport):
+    def __init__(self, initial: str, responses: dict[str, str | tuple[str, ...]]):
+        super().__init__(initial, responses)
+        self._quiet_started: float | None = None
+
     def read_chunk(self, timeout: float) -> str:
         _ = timeout
         if self._queue:
             return self._queue.pop(0)
+        now = time.monotonic()
+        if self._quiet_started is None:
+            self._quiet_started = now
+        if now - self._quiet_started < 0.2:
+            time.sleep(0.01)
+            return ""
         raise TransportError("safe-read-failure")
 
     def close(self) -> None:
@@ -1023,7 +1034,9 @@ def test_startup_readiness_text_in_query_output_fails_closed() -> None:
 def test_transport_read_failure_retains_lease_when_close_fails() -> None:
     manager = ConsoleLeaseManager()
     session = ConsoleSession(
-        _ReadAndCloseFailure("R1>\n", {}), lease_manager=manager,
+        _ReadAndCloseFailure("R1>\n", {}),
+        lease_manager=manager,
+        startup_quiet_seconds=0.05,
     )
     session.open(None)
     with pytest.raises(SessionCleanupError):

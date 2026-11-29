@@ -1,0 +1,371 @@
+{
+    "fixture_id":  "r93-c1000-unknown-command-assumption-189b",
+    "provenance":  "SYNTHETIC_HYPOTHESIS",
+    "not_real_transcript":  true,
+    "note":  "The error line is the known Cisco message hypothesized from the redacted structure; this is not evidence of the original command or transcript.",
+    "aggregate":  {
+                      "chunks":  59,
+                      "bytes":  189,
+                      "prompt_count":  2,
+                      "error_lines":  2,
+                      "prompt_mode":  "user-exec"
+                  },
+    "assumed_error_line":  "% Unknown command or computer name, or unable to find computer address",
+    "full_text":  "% Unknown command or computer name, or unable to find computer address\r\nxx-xxxxx-xx\u003e\r\nxx-xxxxx-xx\u003exxx\r\n% Unknown command or computer name, or unable to find computer address\r\nxx-xxxxx-xx\u003e\r\n",
+    "chunks":  [
+                   {
+                       "index":  0,
+                       "length":  4,
+                       "delay_ms":  0,
+                       "text":  "% Un"
+                   },
+                   {
+                       "index":  1,
+                       "length":  4,
+                       "delay_ms":  20,
+                       "text":  "know"
+                   },
+                   {
+                       "index":  2,
+                       "length":  4,
+                       "delay_ms":  40,
+                       "text":  "n co"
+                   },
+                   {
+                       "index":  3,
+                       "length":  4,
+                       "delay_ms":  60,
+                       "text":  "mman"
+                   },
+                   {
+                       "index":  4,
+                       "length":  4,
+                       "delay_ms":  80,
+                       "text":  "d or"
+                   },
+                   {
+                       "index":  5,
+                       "length":  4,
+                       "delay_ms":  100,
+                       "text":  " com"
+                   },
+                   {
+                       "index":  6,
+                       "length":  4,
+                       "delay_ms":  120,
+                       "text":  "pute"
+                   },
+                   {
+                       "index":  7,
+                       "length":  4,
+                       "delay_ms":  140,
+                       "text":  "r na"
+                   },
+                   {
+                       "index":  8,
+                       "length":  4,
+                       "delay_ms":  160,
+                       "text":  "me, "
+                   },
+                   {
+                       "index":  9,
+                       "length":  4,
+                       "delay_ms":  180,
+                       "text":  "or u"
+                   },
+                   {
+                       "index":  10,
+                       "length":  4,
+                       "delay_ms":  200,
+                       "text":  "nabl"
+                   },
+                   {
+                       "index":  11,
+                       "length":  4,
+                       "delay_ms":  220,
+                       "text":  "e to"
+                   },
+                   {
+                       "index":  12,
+                       "length":  3,
+                       "delay_ms":  240,
+                       "text":  " fi"
+                   },
+                   {
+                       "index":  13,
+                       "length":  3,
+                       "delay_ms":  260,
+                       "text":  "nd "
+                   },
+                   {
+                       "index":  14,
+                       "length":  3,
+                       "delay_ms":  280,
+                       "text":  "com"
+                   },
+                   {
+                       "index":  15,
+                       "length":  3,
+                       "delay_ms":  300,
+                       "text":  "put"
+                   },
+                   {
+                       "index":  16,
+                       "length":  3,
+                       "delay_ms":  320,
+                       "text":  "er "
+                   },
+                   {
+                       "index":  17,
+                       "length":  3,
+                       "delay_ms":  340,
+                       "text":  "add"
+                   },
+                   {
+                       "index":  18,
+                       "length":  3,
+                       "delay_ms":  360,
+                       "text":  "res"
+                   },
+                   {
+                       "index":  19,
+                       "length":  3,
+                       "delay_ms":  380,
+                       "text":  "s\r\n"
+                   },
+                   {
+                       "index":  20,
+                       "length":  3,
+                       "delay_ms":  400,
+                       "text":  "xx-"
+                   },
+                   {
+                       "index":  21,
+                       "length":  3,
+                       "delay_ms":  420,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  22,
+                       "length":  3,
+                       "delay_ms":  440,
+                       "text":  "xx-"
+                   },
+                   {
+                       "index":  23,
+                       "length":  3,
+                       "delay_ms":  460,
+                       "text":  "xx\u003e"
+                   },
+                   {
+                       "index":  24,
+                       "length":  3,
+                       "delay_ms":  480,
+                       "text":  "\r\nx"
+                   },
+                   {
+                       "index":  25,
+                       "length":  3,
+                       "delay_ms":  500,
+                       "text":  "x-x"
+                   },
+                   {
+                       "index":  26,
+                       "length":  3,
+                       "delay_ms":  520,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  27,
+                       "length":  3,
+                       "delay_ms":  540,
+                       "text":  "x-x"
+                   },
+                   {
+                       "index":  28,
+                       "length":  3,
+                       "delay_ms":  560,
+                       "text":  "x\u003ex"
+                   },
+                   {
+                       "index":  29,
+                       "length":  3,
+                       "delay_ms":  580,
+                       "text":  "xx\r"
+                   },
+                   {
+                       "index":  30,
+                       "length":  3,
+                       "delay_ms":  600,
+                       "text":  "\n% "
+                   },
+                   {
+                       "index":  31,
+                       "length":  3,
+                       "delay_ms":  620,
+                       "text":  "Unk"
+                   },
+                   {
+                       "index":  32,
+                       "length":  3,
+                       "delay_ms":  640,
+                       "text":  "now"
+                   },
+                   {
+                       "index":  33,
+                       "length":  3,
+                       "delay_ms":  660,
+                       "text":  "n c"
+                   },
+                   {
+                       "index":  34,
+                       "length":  3,
+                       "delay_ms":  680,
+                       "text":  "omm"
+                   },
+                   {
+                       "index":  35,
+                       "length":  3,
+                       "delay_ms":  700,
+                       "text":  "and"
+                   },
+                   {
+                       "index":  36,
+                       "length":  3,
+                       "delay_ms":  720,
+                       "text":  " or"
+                   },
+                   {
+                       "index":  37,
+                       "length":  3,
+                       "delay_ms":  740,
+                       "text":  " co"
+                   },
+                   {
+                       "index":  38,
+                       "length":  3,
+                       "delay_ms":  760,
+                       "text":  "mpu"
+                   },
+                   {
+                       "index":  39,
+                       "length":  3,
+                       "delay_ms":  780,
+                       "text":  "ter"
+                   },
+                   {
+                       "index":  40,
+                       "length":  3,
+                       "delay_ms":  800,
+                       "text":  " na"
+                   },
+                   {
+                       "index":  41,
+                       "length":  3,
+                       "delay_ms":  820,
+                       "text":  "me,"
+                   },
+                   {
+                       "index":  42,
+                       "length":  3,
+                       "delay_ms":  840,
+                       "text":  " or"
+                   },
+                   {
+                       "index":  43,
+                       "length":  3,
+                       "delay_ms":  860,
+                       "text":  " un"
+                   },
+                   {
+                       "index":  44,
+                       "length":  3,
+                       "delay_ms":  880,
+                       "text":  "abl"
+                   },
+                   {
+                       "index":  45,
+                       "length":  3,
+                       "delay_ms":  900,
+                       "text":  "e t"
+                   },
+                   {
+                       "index":  46,
+                       "length":  3,
+                       "delay_ms":  920,
+                       "text":  "o f"
+                   },
+                   {
+                       "index":  47,
+                       "length":  3,
+                       "delay_ms":  940,
+                       "text":  "ind"
+                   },
+                   {
+                       "index":  48,
+                       "length":  3,
+                       "delay_ms":  960,
+                       "text":  " co"
+                   },
+                   {
+                       "index":  49,
+                       "length":  3,
+                       "delay_ms":  980,
+                       "text":  "mpu"
+                   },
+                   {
+                       "index":  50,
+                       "length":  3,
+                       "delay_ms":  1000,
+                       "text":  "ter"
+                   },
+                   {
+                       "index":  51,
+                       "length":  3,
+                       "delay_ms":  1020,
+                       "text":  " ad"
+                   },
+                   {
+                       "index":  52,
+                       "length":  3,
+                       "delay_ms":  1040,
+                       "text":  "dre"
+                   },
+                   {
+                       "index":  53,
+                       "length":  3,
+                       "delay_ms":  1060,
+                       "text":  "ss\r"
+                   },
+                   {
+                       "index":  54,
+                       "length":  3,
+                       "delay_ms":  1080,
+                       "text":  "\nxx"
+                   },
+                   {
+                       "index":  55,
+                       "length":  3,
+                       "delay_ms":  1100,
+                       "text":  "-xx"
+                   },
+                   {
+                       "index":  56,
+                       "length":  3,
+                       "delay_ms":  1120,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  57,
+                       "length":  3,
+                       "delay_ms":  1140,
+                       "text":  "-xx"
+                   },
+                   {
+                       "index":  58,
+                       "length":  3,
+                       "delay_ms":  1160,
+                       "text":  "\u003e\r\n"
+                   }
+               ]
+}

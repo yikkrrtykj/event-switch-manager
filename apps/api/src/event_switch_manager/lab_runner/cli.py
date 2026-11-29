@@ -141,7 +141,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="EventSwitchManager-ConsoleLab",
         description="受控 Cisco Console 只读实验工具（本地、离线、operator-assisted）",
     )
-    parser.add_argument("--version", action="version", version="EventSwitchManager-ConsoleLab R92")
+    parser.add_argument("--version", action="version", version="EventSwitchManager-ConsoleLab R93")
     parser.add_argument("--self-test", action="store_true", help="离线自检；不枚举也不打开串口")
     parser.add_argument(
         "--artifact-check", action="store_true",
@@ -686,6 +686,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
     query_status = "NOT_ATTEMPTED"
     attachment_established = False
     startup_readiness = False
+    sync_candidate = False
     error: str | None = None
     cancelled = False
     wake_sent = False
@@ -740,18 +741,62 @@ def _run_experiment(args: argparse.Namespace) -> int:
         session.open(None, initial_timeout=10.0, allow_silent=True)
         connection_state = "OPENED"
         transport_status = "OPENED"
-        attachment_status = (
-            "ATTACHED"
-            if session.is_attached
-            else (
-                "AWAITING_RETURN"
-                if session.state is SessionState.AWAITING_RETURN
-                else "AWAITING_PROMPT"
-            )
-        )
+        if session.state is SessionState.AWAITING_RETURN:
+            attachment_status = "AWAITING_RETURN"
+        elif session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
+            attachment_status = "AWAITING_SYNC_CONFIRMATION"
+        elif session.is_attached:
+            attachment_status = "ATTACHED"
+        else:
+            attachment_status = "AWAITING_PROMPT"
         attachment_established = session.is_attached
         _check_cancel()
-        if session.state is SessionState.AWAITING_RETURN:
+        if session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
+            sync_candidate = True
+            phase = "sync-confirmation"
+            sync = session.initial_sync
+            sync_diag = sync.diagnostics() if sync is not None else {}
+            errors = ",".join(sync.error_classes) if sync else ""
+            history = ",".join(sync.history_kinds) if sync else ""
+            print(
+                "DEVICE-STATE=AWAITING_SYNC_CONFIRMATION "
+                "检测到历史终端输出；尚未建立可靠会话，禁止查询。",
+            )
+            print(
+                "INITIAL-SYNC "
+                f"status={sync_diag.get('status')} "
+                f"prompt_mode={sync_diag.get('prompt_mode')} "
+                f"prompt_count={sync_diag.get('prompt_count')} "
+                f"errors={errors or 'none'} "
+                f"history={history or 'none'} "
+                f"echo={sync_diag.get('command_echo_suspected')} "
+                f"chunks={sync_diag.get('chunks')} "
+                f"bytes={sync_diag.get('bytes')}",
+            )
+            if not _confirm(
+                "检测到历史终端输出"
+                f"（Prompt 候选={sync.prompt_count if sync else '?'}, "
+                f"错误类别={errors or 'none'}, "
+                f"命令回显={sync_diag.get('command_echo_suspected')}）。"
+                "请独立确认当前设备是空命令行、安全、非生产状态；"
+                "输入 YES 后最多发送一次 CR 建立新 Prompt 边界: ",
+            ):
+                raise ConsoleOperatorAbort(
+                    "operator declined historical terminal sync confirmation",
+                )
+            if not _confirm(
+                "再次确认设备当前无未提交命令，允许发送唯一一次 CR？输入 y 继续: ",
+            ):
+                raise ConsoleOperatorAbort("operator did not confirm sync boundary")
+            _check_cancel()
+            phase = "sync-boundary"
+            session.begin_fresh_boundary()
+            session.wake_once()
+            wake_sent = True
+            wake_confirmed = True
+            phase = "post-wake-attach"
+            session.finish_attach(None, timeout=30.0)
+        elif session.state is SessionState.AWAITING_RETURN:
             startup_readiness = True
             phase = "startup-readiness"
             print(
@@ -1093,6 +1138,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         "wake_sent": wake_sent,
         "wake_confirmed": wake_confirmed,
         "startup_readiness": startup_readiness,
+        "sync_candidate": sync_candidate,
         "terminal": session.terminal_diagnostics,
     }
     experiment_verdict = (
@@ -1118,6 +1164,8 @@ def _run_experiment(args: argparse.Namespace) -> int:
         "wake_sent": wake_sent,
         "wake_confirmed": wake_confirmed,
         "startup_readiness": startup_readiness,
+        "sync_candidate": sync_candidate,
+        "sync_boundary_confirmed": session.sync_boundary_confirmed,
         "operator_confirmations": confirmations[0],
         "operator_final_review": final_review_confirmed,
         "readonly_queries_completed": queries_complete,

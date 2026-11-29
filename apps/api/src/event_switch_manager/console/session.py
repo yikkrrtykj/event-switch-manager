@@ -43,8 +43,15 @@ from .parser import (
     ParserEventKind,
     PromptMode,
     command_error_present,
+    prompt_identity_token,
 )
 from .redaction import redact_console_output
+from .synchronization import (
+    InitialSyncResult,
+    InitialTerminalSynchronizer,
+    SyncLimitExceeded,
+    SyncStatus,
+)
 from .transport import ConsoleTransport, TransportDisconnected
 
 DEFAULT_SESSION_TIMEOUT = 2.0
@@ -65,6 +72,7 @@ class SessionState(StrEnum):
     CONNECTING = "CONNECTING"
     AWAITING_PROMPT = "AWAITING_PROMPT"
     AWAITING_RETURN = "AWAITING_RETURN"
+    AWAITING_SYNC_CONFIRMATION = "AWAITING_SYNC_CONFIRMATION"
     AUTHENTICATING = "AUTHENTICATING"
     USER_EXEC = "USER_EXEC"
     PRIVILEGED_EXEC = "PRIVILEGED_EXEC"
@@ -281,6 +289,11 @@ class ConsoleSession:
         self._cleanup_error: dict[str, object] | None = None
         self._startup_readiness_seen = False
         self._startup_host_token: str | None = None
+        self._initial_sync: InitialSyncResult | None = None
+        self._sync_expected_identity: str | None = None
+        self._sync_expected_mode: PromptMode | None = None
+        self._sync_boundary_confirmed = False
+        self._sync_boundary_prompt_identity: str | None = None
         self._terminal_diag_started = time.monotonic()
         self._terminal_rx_chunks = 0
         self._terminal_rx_bytes = 0
@@ -308,6 +321,21 @@ class ConsoleSession:
     @property
     def startup_readiness_seen(self) -> bool:
         return self._startup_readiness_seen
+
+    @property
+    def initial_sync(self) -> InitialSyncResult | None:
+        with self._state_lock:
+            return self._initial_sync
+
+    @property
+    def sync_confirmation_required(self) -> bool:
+        with self._state_lock:
+            return self._state is SessionState.AWAITING_SYNC_CONFIRMATION
+
+    @property
+    def sync_boundary_confirmed(self) -> bool:
+        with self._state_lock:
+            return self._sync_boundary_confirmed
 
     @property
     def authentication_prompt_seen(self) -> bool:
@@ -339,6 +367,12 @@ class ConsoleSession:
             "authentication_completed": self._authentication_completed,
             "startup_readiness_seen": self._startup_readiness_seen,
             "startup_host_token": self._startup_host_token,
+            "initial_sync": (
+                self._initial_sync.diagnostics()
+                if self._initial_sync is not None else None
+            ),
+            "sync_boundary_confirmed": self._sync_boundary_confirmed,
+            "sync_boundary_prompt_identity": self._sync_boundary_prompt_identity,
         }
 
     def _record_terminal_chunk(self, chunk: str) -> None:
@@ -576,24 +610,11 @@ class ConsoleSession:
                     self._cancel_event.is_set,
                 )
             self._state = SessionState.AWAITING_PROMPT
-            try:
-                read = self._read_for_prompt(
-                    timeout=initial_timeout,
-                    allow_startup_readiness=True,
-                )
-                if read.startup_ready:
-                    self._startup_readiness_seen = True
-                    self._state = SessionState.AWAITING_RETURN
-                    return
-            except ConsoleTimeout:
-                if allow_silent and not self._last_prompt_read_saw_data:
-                    # True silence can be offered an explicit, operator-
-                    # confirmed single wake.  Any consumed banner/output is
-                    # ambiguous and must fail closed instead.
-                    self._state = SessionState.AWAITING_PROMPT
-                    return
-                raise
-            self._complete_attach(read, credentials)
+            self._open_initial_sync(
+                credentials,
+                initial_timeout=initial_timeout,
+                allow_silent=allow_silent,
+            )
         except Exception as exc:
             if self._auth_prompt_seen:
                 failure_stage = "authentication"
@@ -610,6 +631,123 @@ class ConsoleSession:
             if isinstance(exc, SessionError):
                 raise
             raise SessionError("console session failed") from exc
+
+    def _open_initial_sync(
+        self,
+        credentials: ConsoleCredentials | None,
+        *,
+        initial_timeout: float | None,
+        allow_silent: bool,
+    ) -> None:
+        """Read and classify initial terminal state before any send.
+
+        This is deliberately separate from command-response completion.  No
+        credential, query, wake or pagination byte is written here.
+        """
+        synchronizer = InitialTerminalSynchronizer()
+        timeout = self._timeout if initial_timeout is None else initial_timeout
+        deadline = time.monotonic() + max(0.0, timeout)
+        quiet = self._startup_quiet_seconds
+        last_data_at: float | None = None
+        while True:
+            now = time.monotonic()
+            self._check_discovery_budget()
+            if self._lab_gate is not None:
+                self._lab_gate.check_active()
+                remaining = self._lab_gate.remaining_seconds()
+                if remaining is not None:
+                    deadline = min(deadline, now + max(0.0, remaining))
+            pending_fn = getattr(self._transport, "pending_data", None)
+            pending = bool(pending_fn()) if callable(pending_fn) else False
+            if not pending and last_data_at is not None and now - last_data_at >= quiet:
+                break
+            if now >= deadline:
+                if pending:
+                    raise ConsoleTimeout(
+                        "initial terminal synchronization did not settle",
+                    )
+                break
+            read_limit = max(0.001, min(0.05, deadline - now))
+            chunk = self._transport.read_chunk(read_limit)
+            if not chunk:
+                continue
+            synchronizer.feed(chunk)
+            self._record_terminal_chunk(chunk)
+            self._last_prompt_read_saw_data = True
+            last_data_at = time.monotonic()
+
+        try:
+            result = synchronizer.finalize()
+        except SyncLimitExceeded as exc:
+            raise UnsafeConsoleState("initial terminal synchronization limit exceeded") from exc
+        self._initial_sync = result
+        if result.prompt_identity is not None:
+            self._terminal_prompt_identity = result.prompt_identity
+            self._terminal_prompt_candidates = result.prompt_count
+            self._terminal_prompt_repeats = result.prompt_repeats
+            if result.mode is not None:
+                mode_key = result.mode.value
+                self._terminal_prompt_modes[mode_key] = (
+                    self._terminal_prompt_modes.get(mode_key, 0) + 1
+                )
+        if result.status is SyncStatus.NO_DATA:
+            if allow_silent and synchronizer.chunks == 0:
+                self._parser.reset()
+                self._state = SessionState.AWAITING_PROMPT
+                return
+            raise ConsoleTimeout("initial terminal synchronization timeout")
+        if result.status is SyncStatus.FAILED:
+            raise UnsafeConsoleState(
+                f"initial terminal synchronization failed: {result.reason}",
+            )
+        if result.status is SyncStatus.STARTUP_READY:
+            self._startup_readiness_seen = True
+            self._startup_host_token = result.startup_host_token
+            self._parser.reset()
+            self._state = SessionState.AWAITING_RETURN
+            return
+        if result.status is SyncStatus.AUTH_PROMPT:
+            self._auth_prompt_seen = True
+            self._parser.reset()
+            self._complete_attach(
+                _PromptRead("", None, result.auth_prompt),
+                credentials,
+            )
+            return
+        if result.status is SyncStatus.CLEAN_PROMPT:
+            self._parser.reset()
+            self._complete_attach(
+                _PromptRead("", result.mode, None, result.prompt),
+                credentials,
+            )
+            return
+        if result.status is SyncStatus.HISTORICAL_CANDIDATE:
+            if result.prompt is None or result.mode is None:
+                raise UnsafeConsoleState("historical terminal has no final prompt")
+            self._parser.reset()
+            self._sync_expected_identity = result.prompt_identity
+            self._sync_expected_mode = result.mode
+            self._state = SessionState.AWAITING_SYNC_CONFIRMATION
+            return
+        raise UnsafeConsoleState("unrecognized initial terminal synchronization state")
+
+    def begin_fresh_boundary(self) -> None:
+        """Switch a historical sync candidate into the strict command phase."""
+        with self._state_lock:
+            if self._state is not SessionState.AWAITING_SYNC_CONFIRMATION:
+                raise SessionStateError(
+                    "console is not awaiting sync confirmation",
+                )
+            if self._lab_gate is None:
+                raise LiveDeviceDisabled(
+                    "fresh terminal boundary requires the lab runner",
+                )
+            if self._sync_expected_identity is None:
+                raise UnsafeConsoleState("historical sync identity is missing")
+            self._parser.reset()
+            self._state = SessionState.AWAITING_PROMPT
+            self._sync_boundary_confirmed = False
+            self._sync_boundary_prompt_identity = None
 
     def _drain_auth_prompt_padding(self) -> None:
         """Consume bounded trailing whitespace from a split auth prompt.
@@ -834,6 +972,17 @@ class ConsoleSession:
         name = read.prompt[:-1].strip()
         if not name:
             raise UnsafeConsoleState("console prompt identity is empty")
+        if self._sync_expected_identity is not None:
+            identity = prompt_identity_token(read.prompt, read.mode)
+            if (
+                identity != self._sync_expected_identity
+                or read.mode is not self._sync_expected_mode
+            ):
+                raise UnsafeConsoleState(
+                    "fresh terminal boundary changed prompt identity or mode",
+                )
+            self._sync_boundary_confirmed = True
+            self._sync_boundary_prompt_identity = identity
         self._prompt_name = name
         self._prompt_mode = read.mode
         self._state = (

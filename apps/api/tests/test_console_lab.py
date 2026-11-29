@@ -1349,7 +1349,7 @@ def test_expired_authorization_blocks_next_send() -> None:
         target,
         com_endpoint=port.port,
         adapter_identity=port.adapter_identity,
-        ttl_seconds=0.05,
+        ttl_seconds=0.5,
         operator_confirmed=True,
         artifact_sha256="a" * 64,
         software_git_sha="b" * 40,
@@ -1364,11 +1364,12 @@ def test_expired_authorization_blocks_next_send() -> None:
         transport,
         lab_gate=auth,
         completion_policy=LiveCompletionPolicy(quiet_seconds=0.005),
-        timeout=0.2,
+        timeout=1.5,
+        startup_quiet_seconds=0.05,
     )
-    session.open(None, initial_timeout=0.2)
+    session.open(None, initial_timeout=1.5)
     try:
-        time.sleep(0.07)
+        time.sleep(0.55)
         with pytest.raises(SessionError):
             session.query_result(ConsoleQuery.VERSION)
     finally:
@@ -2234,6 +2235,148 @@ def test_run_experiment_bluetooth_manual_binding_happy_path(
     assert payload["evidence"]["source"] == "AUTHORIZED_LIVE_LAB"
 
 
+def test_c1000_historical_sync_to_real_observation_and_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from event_switch_manager.console.allowlist import resolve_query_for_profile
+    from event_switch_manager.lab_runner import cli as lab_cli
+
+    fixture_dir = Path(__file__).parent / "fixtures" / "console"
+    sync_fixture = json.loads(
+        (fixture_dir / "r93_c1000_unknown_command_assumption_189b.json")
+        .read_text(encoding="utf-8"),
+    )
+    responses_fixture = json.loads(
+        (fixture_dir / "r84_c1000_16t.json").read_text(encoding="utf-8"),
+    )
+    target = get_target("c1000")
+    responses: dict[str, str] = {}
+    for query in target.allowed_queries:
+        raw = responses_fixture["responses"].get(query.value.upper())
+        if raw is None:
+            continue
+        raw = raw.replace("--More--\n", "").replace("--More--\r\n", "")
+        command = resolve_query_for_profile(target.profile, query).command
+        responses[command] = raw
+
+    class HistoricalSerial(FakeSerial):
+        def write(self, data: bytes) -> int:
+            text = data.decode("ascii").rstrip("\r\n")
+            self.writes.append(data)
+            if text == "":
+                self.buffer += "xx-xxxxx-xx>\r\n"
+            elif text == " ":
+                return len(data)
+            elif text in responses:
+                self.buffer += responses[text] + "xx-xxxxx-xx>\r\n"
+            return len(data)
+
+    port = _port()
+    discovery = _discovery(port)
+    serial = HistoricalSerial(initial=sync_fixture["full_text"])
+    metadata = LabBuildMetadata("a" * 40, "b" * 64, "test", True, True)
+    monkeypatch.setattr(LabBuildMetadata, "load", classmethod(lambda _cls: metadata))
+    monkeypatch.setattr(lab_cli, "discover_serial_ports", lambda: discovery)
+    monkeypatch.setattr(
+        lab_cli,
+        "_confirm",
+        lambda prompt, **_kwargs: "enable" not in prompt.casefold(),
+    )
+    monkeypatch.setattr(
+        lab_cli,
+        "AuthorizedSerialTransport",
+        lambda auth, parameters=None: AuthorizedSerialTransport(
+            auth,
+            discovery=lambda: discovery,
+            serial_factory=lambda _port, _params: serial,
+        ),
+    )
+    exit_code = lab_cli.run_experiment(argparse.Namespace(
+        target="c1000",
+        com="COM3",
+        ttl_minutes=5.0,
+        output_dir=str(tmp_path),
+    ))
+    assert exit_code == 0
+    report = next(tmp_path.glob("experiment-*/console-lab-report.json"))
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    connection = payload["connection"]
+    assert connection["sync_candidate"] is True
+    assert connection["sync_boundary_confirmed"] is True
+    assert connection["status"] == "RELEASED"
+    assert connection["readonly_queries_completed"] is True
+    assert serial.writes[0] == b"\r"
+    assert all(b"copy running" not in value for value in serial.writes)
+    query_names = {item["query"] for item in payload["queries"]}
+    assert {
+        "version", "inventory", "interfaces", "boot", "storage",
+    } <= query_names
+    assert payload["observation"]["family"] == "catalyst-c1000"
+    assert payload["observation"]["exact_pid"] == "C1000-16T-2G-L"
+    assert payload["observation"]["completeness"] in {"complete", "partial"}
+    assert payload["evidence"]["completeness"] in {"complete", "partial"}
+    assert payload["diagnostics"]["terminal"]["initial_sync"]["status"] == (
+        "HISTORICAL_CANDIDATE"
+    )
+    assert payload["diagnostics"]["terminal"]["sync_boundary_confirmed"] is True
+
+
+def test_historical_sync_decline_sends_no_cr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from event_switch_manager.lab_runner import cli as lab_cli
+
+    fixture = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures"
+            / "console"
+            / "r93_c1000_unknown_command_assumption_189b.json"
+        ).read_text(encoding="utf-8"),
+    )
+    port = _port()
+    discovery = _discovery(port)
+    serial = FakeSerial(initial=fixture["full_text"])
+    metadata = LabBuildMetadata("a" * 40, "b" * 64, "test", True, True)
+    monkeypatch.setattr(LabBuildMetadata, "load", classmethod(lambda _cls: metadata))
+    monkeypatch.setattr(lab_cli, "discover_serial_ports", lambda: discovery)
+    confirm_calls = 0
+
+    def confirm(*_args: object, **_kwargs: object) -> bool:
+        nonlocal confirm_calls
+        confirm_calls += 1
+        return confirm_calls == 1
+
+    monkeypatch.setattr(lab_cli, "_confirm", confirm)
+    monkeypatch.setattr(
+        lab_cli,
+        "AuthorizedSerialTransport",
+        lambda auth, parameters=None: AuthorizedSerialTransport(
+            auth,
+            discovery=lambda: discovery,
+            serial_factory=lambda _port, _params: serial,
+        ),
+    )
+    exit_code = lab_cli.run_experiment(argparse.Namespace(
+        target="c1000",
+        com="COM3",
+        ttl_minutes=5.0,
+        output_dir=str(tmp_path),
+    ))
+    assert exit_code != 0
+    assert serial.writes == []
+    report = next(tmp_path.glob("experiment-*/console-lab-report.json"))
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["connection"]["sync_candidate"] is True
+    assert payload["connection"]["wake_sent"] is False
+    assert payload["connection"]["readonly_queries_completed"] is False
+    assert payload["diagnostics"]["terminal"]["initial_sync"]["status"] == (
+        "HISTORICAL_CANDIDATE"
+    )
+
+
 def test_startup_readiness_to_c1000_queries_complete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2378,7 +2521,7 @@ def test_attach_prompt_collision_reports_stage_and_terminal_diagnostics(
 
     port = _port()
     discovery = _discovery(port)
-    serial = FakeSerial(initial="banner\r\nR1#\r\nR2#\r\n")
+    serial = FakeSerial(initial="banner\r\nR1#\r\n")
     metadata = LabBuildMetadata("a" * 40, "b" * 64, "test", True, True)
     monkeypatch.setattr(LabBuildMetadata, "load", classmethod(lambda _cls: metadata))
     monkeypatch.setattr(lab_cli, "discover_serial_ports", lambda: discovery)
@@ -2408,7 +2551,11 @@ def test_attach_prompt_collision_reports_stage_and_terminal_diagnostics(
     assert connection["status"] == "ATTACH_FAILED"
     assert payload["diagnostics"]["phase"] == "passive-attach"
     assert payload["diagnostics"]["primary_failure"]["stage"] == "passive-attach"
-    assert payload["diagnostics"]["terminal"]["prompt_collision_reason"] is not None
+    assert payload["diagnostics"]["terminal"]["prompt_collision_reason"] is None
+    assert payload["diagnostics"]["terminal"]["initial_sync"]["status"] == "FAILED"
+    assert payload["diagnostics"]["terminal"]["initial_sync"]["reason"] == (
+        "unknown-initial-output"
+    )
     assert payload["diagnostics"]["terminal"]["rx_chunk_count"] >= 1
     assert payload["diagnostics"]["wake_sent"] is False
     assert payload["connection"]["readonly_queries_completed"] is False
@@ -2650,6 +2797,8 @@ def test_gui_device_state_markers_are_visible() -> None:
         assert "按 Enter 开始" in app.connection_status_var.get()
         app._append_log("DEVICE-STATE=AWAITING_PROMPT silent\n")
         assert "等待人工唤醒确认" in app.connection_status_var.get()
+        app._append_log("DEVICE-STATE=AWAITING_SYNC_CONFIRMATION history\n")
+        assert "历史终端" in app.connection_status_var.get()
         app._append_log("DEVICE-STATE=USER_EXEC ready\n")
         assert "User EXEC" in app.connection_status_var.get()
         app._append_log("DEVICE-STATE=PRIVILEGED_EXEC ready\n")

@@ -17,7 +17,11 @@ from event_switch_manager.console.parser import (
     PromptMode,
     prompt_identity_token,
 )
-from event_switch_manager.console.session import ConsoleSession, SessionError
+from event_switch_manager.console.session import (
+    ConsoleSession,
+    SessionError,
+    SessionState,
+)
 from event_switch_manager.console.simulator import profiles
 from event_switch_manager.integrations import ConsoleQuery
 
@@ -310,11 +314,11 @@ def _open_chunks(chunks: list[str]) -> ConsoleSession:
 @pytest.mark.parametrize(
     "stream",
     [
-        "banner\r\nR1#\r\nR1#\r\n",
-        "banner\r\nR1#\r\n",
+        "R1#\r\n",
+        "\r\nR1#\r\n",
     ],
 )
-def test_session_chunking_invariance_for_safe_attach(stream: str) -> None:
+def test_session_chunking_invariance_for_clean_initial_prompt(stream: str) -> None:
     outcomes = []
     for variants in _all_split_variants(stream):
         session = _open_chunks(variants)
@@ -334,7 +338,6 @@ def test_session_chunking_invariance_for_safe_attach(stream: str) -> None:
     "stream",
     [
         "R1#\r\nR2#\r\n",
-        "R1#\r\nR1#\r\nR1#\r\nR1#\r\n",
         "R1#\r\ncopy running-config startup-config\r\nR1#\r\n",
         "R1#\r\n%SYS-5-CONFIG_I: asynchronous event\r\nR1#\r\n",
         "R1#\r\nR1(config)#\r\n",
@@ -346,6 +349,24 @@ def test_session_rejects_unsafe_chunked_terminal_states(stream: str) -> None:
     for variants in _all_split_variants(stream):
         with pytest.raises(SessionError):
             session = _open_chunks(variants)
+            session.close()
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        "R1#\r\nR1#\r\n",
+    ],
+)
+def test_session_historical_terminal_requires_sync_confirmation(stream: str) -> None:
+    for variants in _all_split_variants(stream):
+        session = _open_chunks(variants)
+        try:
+            assert session.is_attached is False
+            assert session.state is SessionState.AWAITING_SYNC_CONFIRMATION
+            assert session.initial_sync is not None
+            assert session.initial_sync.boundary_required is True
+        finally:
             session.close()
 
 
@@ -382,7 +403,7 @@ def test_query_response_chunking_is_invariant() -> None:
 
 def test_terminal_diagnostics_are_bounded_and_content_free() -> None:
     session = ConsoleSession(
-        _ChunkTransport(["x" * 10] * 40 + ["\r\nR1#\r\n"]),
+        _ChunkTransport(["R1#\r\n"]),
         lease_manager=ConsoleLeaseManager(),
         timeout=5.0,
     )

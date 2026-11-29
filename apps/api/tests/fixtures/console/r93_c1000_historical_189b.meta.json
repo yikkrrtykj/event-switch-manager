@@ -1,0 +1,18 @@
+{
+  "fixture_id": "r93-c1000-historical-fixtures-meta",
+  "source": "SYNTHETIC_STRUCTURAL_RECONSTRUCTION",
+  "not_real_transcript": true,
+  "note": "The uploaded hardware evidence contained only an aggregate of 59 RX chunks / 189 bytes and a redacted terminal shape. Per-chunk byte lengths and relative arrival delays in these fixtures are synthetic while preserving the 59/189 aggregate and five-line structure. The unknown-command message is a hypothesis, not recovered raw text.",
+  "aggregate": {
+    "chunks": 59,
+    "bytes": 189,
+    "structure_lines": 5,
+    "prompt_mode": "user-exec",
+    "prompt_count": 3,
+    "error_lines": 2
+  },
+  "files": [
+    "r93_c1000_historical_189b.json",
+    "r93_c1000_unknown_command_assumption_189b.json"
+  ]
+}
