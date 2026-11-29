@@ -73,6 +73,7 @@ class SessionState(StrEnum):
     AWAITING_PROMPT = "AWAITING_PROMPT"
     AWAITING_RETURN = "AWAITING_RETURN"
     AWAITING_SYNC_CONFIRMATION = "AWAITING_SYNC_CONFIRMATION"
+    AWAITING_AUTH_CONFIRMATION = "AWAITING_AUTH_CONFIRMATION"
     AUTHENTICATING = "AUTHENTICATING"
     USER_EXEC = "USER_EXEC"
     PRIVILEGED_EXEC = "PRIVILEGED_EXEC"
@@ -294,6 +295,7 @@ class ConsoleSession:
         self._sync_expected_mode: PromptMode | None = None
         self._sync_boundary_confirmed = False
         self._sync_boundary_prompt_identity: str | None = None
+        self._initial_auth_prompt: AuthPromptKind | None = None
         self._terminal_diag_started = time.monotonic()
         self._terminal_rx_chunks = 0
         self._terminal_rx_bytes = 0
@@ -336,6 +338,11 @@ class ConsoleSession:
     def sync_boundary_confirmed(self) -> bool:
         with self._state_lock:
             return self._sync_boundary_confirmed
+
+    @property
+    def authentication_confirmation_required(self) -> bool:
+        with self._state_lock:
+            return self._state is SessionState.AWAITING_AUTH_CONFIRMATION
 
     @property
     def authentication_prompt_seen(self) -> bool:
@@ -709,10 +716,19 @@ class ConsoleSession:
         if result.status is SyncStatus.AUTH_PROMPT:
             self._auth_prompt_seen = True
             self._parser.reset()
-            self._complete_attach(
-                _PromptRead("", None, result.auth_prompt),
-                credentials,
-            )
+            self._initial_auth_prompt = result.auth_prompt
+            if credentials is not None:
+                # An explicit credential object is an operator-supplied
+                # capability; preserve the direct API path.
+                self._complete_attach(
+                    _PromptRead("", None, result.auth_prompt),
+                    credentials,
+                )
+            else:
+                # A lone auth prompt could be historical terminal state from an
+                # earlier client.  Never request or send credentials until the
+                # operator explicitly confirms the current login attempt.
+                self._state = SessionState.AWAITING_AUTH_CONFIRMATION
             return
         if result.status is SyncStatus.CLEAN_PROMPT:
             self._parser.reset()
@@ -730,6 +746,24 @@ class ConsoleSession:
             self._state = SessionState.AWAITING_SYNC_CONFIRMATION
             return
         raise UnsafeConsoleState("unrecognized initial terminal synchronization state")
+
+    def confirm_initial_authentication(
+        self,
+        credentials: ConsoleCredentials | None = None,
+    ) -> None:
+        """Authenticate only after an operator confirms the initial prompt."""
+        with self._state_lock:
+            if self._state is not SessionState.AWAITING_AUTH_CONFIRMATION:
+                raise SessionStateError(
+                    "console is not awaiting initial authentication confirmation",
+                )
+            if self._initial_auth_prompt is None:
+                raise UnsafeConsoleState("initial authentication prompt is missing")
+            self._state = SessionState.AUTHENTICATING
+            self._complete_attach(
+                _PromptRead("", None, self._initial_auth_prompt),
+                credentials,
+            )
 
     def begin_fresh_boundary(self) -> None:
         """Switch a historical sync candidate into the strict command phase."""

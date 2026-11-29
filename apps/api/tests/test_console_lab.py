@@ -804,7 +804,10 @@ def test_split_auth_prompt_trailing_space_is_tolerated() -> None:
     )
     session.open(None, initial_timeout=0.5)
     try:
-        assert session.state is SessionState.USER_EXEC
+        assert session.state is SessionState.AWAITING_AUTH_CONFIRMATION
+        assert serial.writes == []
+        session.confirm_initial_authentication()
+        assert session.is_attached is True
         assert b"lab-pass\r" in serial.writes
     finally:
         session.close()
@@ -1464,9 +1467,15 @@ def test_credential_is_not_sent_after_auth_budget_expiry() -> None:
         auth_timeout=0.01,
         timeout=1.0,
     )
-    with pytest.raises(SessionError):
-        session.open(None, initial_timeout=0.5)
-    assert serial.writes == []
+    session.open(None, initial_timeout=0.5)
+    try:
+        assert session.state is SessionState.AWAITING_AUTH_CONFIRMATION
+        assert serial.writes == []
+        with pytest.raises(SessionError):
+            session.confirm_initial_authentication()
+        assert serial.writes == []
+    finally:
+        session.close()
 
 
 def test_operator_cancel_is_distinguished_from_internal_failure(
@@ -1649,8 +1658,12 @@ def test_credentials_only_requested_at_real_auth_prompt() -> None:
     )
     session.open(None, initial_timeout=0.5)
     try:
+        assert session.state is SessionState.AWAITING_AUTH_CONFIRMATION
+        assert prompts == []
+        assert serial.writes == []
+        session.confirm_initial_authentication()
         assert prompts == ["USERNAME", "PASSWORD"]
-        assert session.state is SessionState.USER_EXEC
+        assert session.is_attached is True
         assert b"lab-user" in b"".join(serial.writes)
         assert b"lab-pass" in b"".join(serial.writes)
     finally:
@@ -2320,6 +2333,59 @@ def test_c1000_historical_sync_to_real_observation_and_report(
         "HISTORICAL_CANDIDATE"
     )
     assert payload["diagnostics"]["terminal"]["sync_boundary_confirmed"] is True
+
+
+def test_cli_initial_auth_prompt_requires_confirmation_before_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from event_switch_manager.lab_runner import cli as lab_cli
+
+    port = _port()
+    discovery = _discovery(port)
+    serial = FakeSerial(initial="Username: ")
+    metadata = LabBuildMetadata("a" * 40, "b" * 64, "test", True, True)
+    monkeypatch.setattr(LabBuildMetadata, "load", classmethod(lambda _cls: metadata))
+    monkeypatch.setattr(lab_cli, "discover_serial_ports", lambda: discovery)
+    provider_calls: list[object] = []
+
+    def provider(kind: object) -> str:
+        provider_calls.append(kind)
+        return "lab-user"
+
+    monkeypatch.setattr(lab_cli, "_lab_credential", provider)
+    confirm_calls = 0
+
+    def confirm(*_args: object, **_kwargs: object) -> bool:
+        nonlocal confirm_calls
+        confirm_calls += 1
+        return confirm_calls == 1
+
+    monkeypatch.setattr(lab_cli, "_confirm", confirm)
+    monkeypatch.setattr(
+        lab_cli,
+        "AuthorizedSerialTransport",
+        lambda auth, parameters=None: AuthorizedSerialTransport(
+            auth,
+            discovery=lambda: discovery,
+            serial_factory=lambda _port, _params: serial,
+        ),
+    )
+    exit_code = lab_cli.run_experiment(argparse.Namespace(
+        target="c1000",
+        com="COM3",
+        ttl_minutes=5.0,
+        output_dir=str(tmp_path),
+    ))
+    assert exit_code != 0
+    assert provider_calls == []
+    assert serial.writes == []
+    report = next(tmp_path.glob("experiment-*/console-lab-report.json"))
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["diagnostics"]["terminal"]["initial_sync"]["status"] == (
+        "AUTH_PROMPT"
+    )
+    assert payload["connection"]["wake_sent"] is False
 
 
 def test_historical_sync_decline_sends_no_cr(

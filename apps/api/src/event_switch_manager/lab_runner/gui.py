@@ -851,6 +851,7 @@ class ConsoleLabGui:
                     "AWAITING_RETURN": "设备提示按 Enter 开始 / 等待人工唤醒确认",
                     "AWAITING_PROMPT": "设备静默 / 等待人工唤醒确认",
                     "AWAITING_SYNC_CONFIRMATION": "历史终端输出 / 等待安全确认",
+                    "AWAITING_AUTH_CONFIRMATION": "初始登录提示 / 等待人工确认",
                     "USER_EXEC": "已进入 User EXEC",
                     "PRIVILEGED_EXEC": "已进入 Privileged EXEC",
                     "READONLY_QUERIES": "开始只读查询",

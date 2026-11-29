@@ -745,13 +745,40 @@ def _run_experiment(args: argparse.Namespace) -> int:
             attachment_status = "AWAITING_RETURN"
         elif session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
             attachment_status = "AWAITING_SYNC_CONFIRMATION"
+        elif session.state is SessionState.AWAITING_AUTH_CONFIRMATION:
+            attachment_status = "AWAITING_AUTH_CONFIRMATION"
         elif session.is_attached:
             attachment_status = "ATTACHED"
         else:
             attachment_status = "AWAITING_PROMPT"
         attachment_established = session.is_attached
         _check_cancel()
-        if session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
+        if session.state is SessionState.AWAITING_AUTH_CONFIRMATION:
+            phase = "authentication-confirmation"
+            auth_sync = session.initial_sync
+            auth_diag = auth_sync.diagnostics() if auth_sync is not None else {}
+            print(
+                "DEVICE-STATE=AWAITING_AUTH_CONFIRMATION "
+                "检测到初始登录提示；尚未发送任何凭据，等待人工确认。",
+            )
+            print(
+                "INITIAL-SYNC "
+                f"status={auth_diag.get('status')} "
+                f"chunks={auth_diag.get('chunks')} "
+                f"bytes={auth_diag.get('bytes')}",
+            )
+            if not _confirm(
+                "检测到初始登录提示，可能来自历史终端或当前登录会话。"
+                "确认当前设备确实在等待本次操作者登录且为非生产设备；"
+                "输入 YES 后才允许读取凭据并发送认证: ",
+            ):
+                raise ConsoleOperatorAbort(
+                    "operator declined initial authentication confirmation",
+                )
+            _check_cancel()
+            phase = "authentication"
+            session.confirm_initial_authentication()
+        elif session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
             sync_candidate = True
             phase = "sync-confirmation"
             sync = session.initial_sync
