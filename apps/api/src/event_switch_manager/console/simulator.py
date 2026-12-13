@@ -308,7 +308,7 @@ class SimulatedConsoleTransport:
         self._queue.clear()
         self._data_available.clear()
         self._stage = "username"
-        self._enqueue("Cisco console simulator fixture\nUsername: ")
+        self._enqueue("Username: ")
 
     def close(self) -> None:
         self._closed = True

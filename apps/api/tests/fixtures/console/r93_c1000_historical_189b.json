@@ -1,0 +1,377 @@
+{
+    "fixture_id":  "r93-c1000-historical-raw-structure-189b",
+    "provenance":  "SYNTHETIC_STRUCTURAL_RECONSTRUCTION",
+    "not_real_transcript":  true,
+    "note":  "Structural mask reconstruction preserving the 189-byte/59-chunk/5-line shape. Original sanitized passive-report(2).json (which contains all 59 chunk records with length, offset_bytes, relative_seconds, and structural preview) is missing from this workspace, so per-chunk lengths and timing here are synthetic rather than real structural replay.",
+    "field_report_present_in_workspace":  false,
+    "real_structural_replay":  false,
+    "inferred_text_hypothesis":  false,
+    "synthetic_chunk_lengths":  true,
+    "synthetic_timing":  true,
+    "aggregate":  {
+                      "chunks":  59,
+                      "bytes":  189,
+                      "prompt_count":  2,
+                      "error_lines":  2,
+                      "prompt_mode":  "user-exec"
+                  },
+    "line_terminators":  "CRLF after each of five lines, including the final prompt",
+    "masked_error_line":  "% xxxxxxx xxxxxxx xx xxxxxxxx xxxx, xx xxxxxx xx xxxx xxxxxxxx xxxxxxx",
+    "full_text":  "% xxxxxxx xxxxxxx xx xxxxxxxx xxxx, xx xxxxxx xx xxxx xxxxxxxx xxxxxxx\r\nxx-xxxxx-xx\u003e\r\nxx-xxxxx-xx\u003exxx\r\n% xxxxxxx xxxxxxx xx xxxxxxxx xxxx, xx xxxxxx xx xxxx xxxxxxxx xxxxxxx\r\nxx-xxxxx-xx\u003e\r\n",
+    "chunks":  [
+                   {
+                       "index":  0,
+                       "length":  4,
+                       "delay_ms":  0,
+                       "text":  "% xx"
+                   },
+                   {
+                       "index":  1,
+                       "length":  4,
+                       "delay_ms":  20,
+                       "text":  "xxxx"
+                   },
+                   {
+                       "index":  2,
+                       "length":  4,
+                       "delay_ms":  40,
+                       "text":  "x xx"
+                   },
+                   {
+                       "index":  3,
+                       "length":  4,
+                       "delay_ms":  60,
+                       "text":  "xxxx"
+                   },
+                   {
+                       "index":  4,
+                       "length":  4,
+                       "delay_ms":  80,
+                       "text":  "x xx"
+                   },
+                   {
+                       "index":  5,
+                       "length":  4,
+                       "delay_ms":  100,
+                       "text":  " xxx"
+                   },
+                   {
+                       "index":  6,
+                       "length":  4,
+                       "delay_ms":  120,
+                       "text":  "xxxx"
+                   },
+                   {
+                       "index":  7,
+                       "length":  4,
+                       "delay_ms":  140,
+                       "text":  "x xx"
+                   },
+                   {
+                       "index":  8,
+                       "length":  4,
+                       "delay_ms":  160,
+                       "text":  "xx, "
+                   },
+                   {
+                       "index":  9,
+                       "length":  4,
+                       "delay_ms":  180,
+                       "text":  "xx x"
+                   },
+                   {
+                       "index":  10,
+                       "length":  4,
+                       "delay_ms":  200,
+                       "text":  "xxxx"
+                   },
+                   {
+                       "index":  11,
+                       "length":  4,
+                       "delay_ms":  220,
+                       "text":  "x xx"
+                   },
+                   {
+                       "index":  12,
+                       "length":  3,
+                       "delay_ms":  240,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  13,
+                       "length":  3,
+                       "delay_ms":  260,
+                       "text":  "xx "
+                   },
+                   {
+                       "index":  14,
+                       "length":  3,
+                       "delay_ms":  280,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  15,
+                       "length":  3,
+                       "delay_ms":  300,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  16,
+                       "length":  3,
+                       "delay_ms":  320,
+                       "text":  "xx "
+                   },
+                   {
+                       "index":  17,
+                       "length":  3,
+                       "delay_ms":  340,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  18,
+                       "length":  3,
+                       "delay_ms":  360,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  19,
+                       "length":  3,
+                       "delay_ms":  380,
+                       "text":  "x\r\n"
+                   },
+                   {
+                       "index":  20,
+                       "length":  3,
+                       "delay_ms":  400,
+                       "text":  "xx-"
+                   },
+                   {
+                       "index":  21,
+                       "length":  3,
+                       "delay_ms":  420,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  22,
+                       "length":  3,
+                       "delay_ms":  440,
+                       "text":  "xx-"
+                   },
+                   {
+                       "index":  23,
+                       "length":  3,
+                       "delay_ms":  460,
+                       "text":  "xx\u003e"
+                   },
+                   {
+                       "index":  24,
+                       "length":  3,
+                       "delay_ms":  480,
+                       "text":  "\r\nx"
+                   },
+                   {
+                       "index":  25,
+                       "length":  3,
+                       "delay_ms":  500,
+                       "text":  "x-x"
+                   },
+                   {
+                       "index":  26,
+                       "length":  3,
+                       "delay_ms":  520,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  27,
+                       "length":  3,
+                       "delay_ms":  540,
+                       "text":  "x-x"
+                   },
+                   {
+                       "index":  28,
+                       "length":  3,
+                       "delay_ms":  560,
+                       "text":  "x\u003ex"
+                   },
+                   {
+                       "index":  29,
+                       "length":  3,
+                       "delay_ms":  580,
+                       "text":  "xx\r"
+                   },
+                   {
+                       "index":  30,
+                       "length":  3,
+                       "delay_ms":  600,
+                       "text":  "\n% "
+                   },
+                   {
+                       "index":  31,
+                       "length":  3,
+                       "delay_ms":  620,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  32,
+                       "length":  3,
+                       "delay_ms":  640,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  33,
+                       "length":  3,
+                       "delay_ms":  660,
+                       "text":  "x x"
+                   },
+                   {
+                       "index":  34,
+                       "length":  3,
+                       "delay_ms":  680,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  35,
+                       "length":  3,
+                       "delay_ms":  700,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  36,
+                       "length":  3,
+                       "delay_ms":  720,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  37,
+                       "length":  3,
+                       "delay_ms":  740,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  38,
+                       "length":  3,
+                       "delay_ms":  760,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  39,
+                       "length":  3,
+                       "delay_ms":  780,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  40,
+                       "length":  3,
+                       "delay_ms":  800,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  41,
+                       "length":  3,
+                       "delay_ms":  820,
+                       "text":  "xx,"
+                   },
+                   {
+                       "index":  42,
+                       "length":  3,
+                       "delay_ms":  840,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  43,
+                       "length":  3,
+                       "delay_ms":  860,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  44,
+                       "length":  3,
+                       "delay_ms":  880,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  45,
+                       "length":  3,
+                       "delay_ms":  900,
+                       "text":  "x x"
+                   },
+                   {
+                       "index":  46,
+                       "length":  3,
+                       "delay_ms":  920,
+                       "text":  "x x"
+                   },
+                   {
+                       "index":  47,
+                       "length":  3,
+                       "delay_ms":  940,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  48,
+                       "length":  3,
+                       "delay_ms":  960,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  49,
+                       "length":  3,
+                       "delay_ms":  980,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  50,
+                       "length":  3,
+                       "delay_ms":  1000,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  51,
+                       "length":  3,
+                       "delay_ms":  1020,
+                       "text":  " xx"
+                   },
+                   {
+                       "index":  52,
+                       "length":  3,
+                       "delay_ms":  1040,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  53,
+                       "length":  3,
+                       "delay_ms":  1060,
+                       "text":  "xx\r"
+                   },
+                   {
+                       "index":  54,
+                       "length":  3,
+                       "delay_ms":  1080,
+                       "text":  "\nxx"
+                   },
+                   {
+                       "index":  55,
+                       "length":  3,
+                       "delay_ms":  1100,
+                       "text":  "-xx"
+                   },
+                   {
+                       "index":  56,
+                       "length":  3,
+                       "delay_ms":  1120,
+                       "text":  "xxx"
+                   },
+                   {
+                       "index":  57,
+                       "length":  3,
+                       "delay_ms":  1140,
+                       "text":  "-xx"
+                   },
+                   {
+                       "index":  58,
+                       "length":  3,
+                       "delay_ms":  1160,
+                       "text":  "\u003e\r\n"
+                   }
+               ]
+}
