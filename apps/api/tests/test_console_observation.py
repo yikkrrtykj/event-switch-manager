@@ -285,7 +285,10 @@ def test_query_timeout_becomes_partial_evidence_without_further_commands() -> No
         timeout_commands=frozenset({ConsoleQuery.LICENSE}),
     )
     session = ConsoleSession(
-        transport, lease_manager=ConsoleLeaseManager(), timeout=0.2,
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     session.open(CREDS)
     evidence = CiscoObservationAdapter().observe(session)

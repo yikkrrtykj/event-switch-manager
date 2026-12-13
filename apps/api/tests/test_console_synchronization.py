@@ -4,17 +4,25 @@ import json
 import random
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+import event_switch_manager.console.session as session_module
 from event_switch_manager.console.lease import ConsoleLeaseManager
 from event_switch_manager.console.models import ConsoleSource
+from event_switch_manager.console.parser import AuthPromptKind
 from event_switch_manager.console.session import (
+    AmbiguousConsoleOutput,
+    ConsoleCredentials,
     ConsoleSession,
+    ConsoleTimeout,
     SessionError,
     SessionState,
     SessionStateError,
+    UnexpectedAuthPrompt,
+    UnsafeConsoleState,
 )
 from event_switch_manager.console.synchronization import (
     MAX_INITIAL_SYNC_BYTES,
@@ -406,3 +414,530 @@ def test_historical_sync_rules_do_not_apply_to_queries() -> None:
         assert session.state is SessionState.FAILED
     finally:
         session.close()
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, delta: float) -> None:
+        self.now += delta
+
+
+class _TimedSyncTransport:
+    source = ConsoleSource.SIMULATOR
+    port_identity = "sim:r93-timed-sync"
+    lease_endpoint = "sim:r93-timed-sync"
+    identity_quality = "stable"
+
+    def __init__(
+        self,
+        clock: _FakeClock,
+        reads: list[tuple[float, str]],
+        *,
+        always_pending: bool = False,
+    ) -> None:
+        self._clock = clock
+        self._reads = list(reads)
+        self._always_pending = always_pending
+        self._open = False
+        self.writes: list[str] = []
+
+    def pending_data(self) -> bool:
+        return self._always_pending or bool(self._reads)
+
+    def open(self) -> None:
+        self._open = True
+
+    def close(self) -> None:
+        self._open = False
+
+    def write(self, text: str) -> None:
+        self.writes.append(text)
+
+    def read_chunk(self, timeout: float) -> str:
+        if not self._open:
+            raise RuntimeError("closed")
+        if self._reads:
+            delay, chunk = self._reads.pop(0)
+            self._clock.advance(delay)
+            return chunk
+        self._clock.advance(timeout)
+        return ""
+
+
+def _assert_failed_lockout(
+    session: ConsoleSession,
+    transport: Any,
+    provider_calls: list[AuthPromptKind] | None = None,
+) -> None:
+    writes_before = list(transport.writes)
+    calls_before = list(provider_calls) if provider_calls is not None else []
+    assert session.state is SessionState.FAILED
+    assert session.sync_boundary_confirmed is False
+    assert session.is_attached is False
+    with pytest.raises(SessionStateError):
+        session.wake_once()
+    with pytest.raises(SessionStateError):
+        session.begin_fresh_boundary()
+    with pytest.raises(SessionStateError):
+        session.finish_attach(None, timeout=0.5)
+    with pytest.raises(SessionStateError):
+        session.confirm_initial_authentication()
+    with pytest.raises(SessionStateError):
+        session.enable_with_operator()
+    with pytest.raises(SessionStateError):
+        session.query_result(ConsoleQuery.VERSION)
+    assert transport.writes == writes_before
+    if provider_calls is not None:
+        assert provider_calls == calls_before
+
+
+def test_initial_sync_deadline_does_not_bypass_quiet_window_when_pending_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(clock, [(0.05, "R1>\r\n")])
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.08,
+    )
+    with pytest.raises(ConsoleTimeout):
+        session.open(None, initial_timeout=0.10, allow_silent=True)
+    assert transport.writes == []
+    assert provider_calls == []
+    _assert_failed_lockout(session, transport, provider_calls)
+
+
+@pytest.mark.parametrize(
+    ("reads", "credentials"),
+    [
+        ([(0.0, "R1"), (0.09, ">\r\n")], None),
+        ([(0.0, "R1#\r\n"), (0.09, "R1#\r\n")], None),
+        (
+            [
+                (0.0, "lab-c1000 con0 is now available\r\n"),
+                (0.09, "Press RETURN to get started.\r\n"),
+            ],
+            None,
+        ),
+        ([(0.0, "User"), (0.09, "name: ")], None),
+        (
+            [(0.0, "User"), (0.09, "name: ")],
+            ConsoleCredentials("lab-user", "lab-pass"),
+        ),
+    ],
+)
+def test_initial_sync_last_chunk_near_deadline_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    reads: list[tuple[float, str]],
+    credentials: ConsoleCredentials | None,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(clock, reads)
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    with pytest.raises(ConsoleTimeout):
+        session.open(credentials, initial_timeout=0.10, allow_silent=True)
+    assert transport.writes == []
+    assert provider_calls == []
+    _assert_failed_lockout(session, transport, provider_calls)
+
+
+def test_initial_sync_slow_read_overshooting_deadline_still_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(
+        clock,
+        [(0.15, "R1>\r\n"), (0.15, "")],
+    )
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        timeout=1.0,
+        startup_quiet_seconds=0.10,
+    )
+    with pytest.raises(ConsoleTimeout):
+        session.open(None, initial_timeout=0.20, allow_silent=True)
+    assert transport.writes == []
+    _assert_failed_lockout(session, transport)
+
+
+def test_initial_sync_pending_true_at_deadline_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(
+        clock,
+        [(0.01, "R1>\r\n")],
+        always_pending=True,
+    )
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    with pytest.raises(ConsoleTimeout):
+        session.open(None, initial_timeout=0.10, allow_silent=True)
+    assert transport.writes == []
+    _assert_failed_lockout(session, transport)
+
+
+def test_initial_sync_truly_silent_device_still_enters_awaiting_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(clock, [])
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, initial_timeout=0.10, allow_silent=True)
+    try:
+        assert session.state is SessionState.AWAITING_PROMPT
+        assert transport.writes == []
+    finally:
+        session.close()
+
+
+def test_initial_sync_whitespace_only_at_deadline_is_not_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(
+        session_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic),
+    )
+    transport = _TimedSyncTransport(clock, [(0.08, "\r\n")])
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    with pytest.raises(ConsoleTimeout):
+        session.open(None, initial_timeout=0.10, allow_silent=True)
+    assert transport.writes == []
+    _assert_failed_lockout(session, transport)
+
+
+@pytest.mark.parametrize(
+    "auth_response",
+    [
+        "Username: ",
+        "Password: ",
+        "Enable Password: ",
+        "User Access Verification\r\nUsername: ",
+    ],
+)
+@pytest.mark.parametrize(
+    "attach_credentials",
+    [
+        None,
+        ConsoleCredentials("lab-user", "lab-pass", "lab-enable"),
+    ],
+)
+def test_fresh_boundary_rejects_auth_prompts_with_zero_credential_reads_and_writes(
+    auth_response: str,
+    attach_credentials: ConsoleCredentials | None,
+) -> None:
+    _, chunks = _fixture("r93_c1000_unknown_command_assumption_189b.json")
+    transport = _SyncTransport(chunks, auth_response)
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "unexpected-secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        assert session.state is SessionState.AWAITING_SYNC_CONFIRMATION
+        session.begin_fresh_boundary()
+        session.wake_once()
+        assert transport.writes == ["\r"]
+        with pytest.raises(UnexpectedAuthPrompt):
+            session.finish_attach(attach_credentials, timeout=1.0)
+        assert provider_calls == []
+        assert transport.writes == ["\r"]
+        _assert_failed_lockout(session, transport, provider_calls)
+    finally:
+        session.close()
+
+
+def test_fresh_boundary_does_not_auto_enable_even_with_credentials() -> None:
+    _, chunks = _fixture("r93_c1000_unknown_command_assumption_189b.json")
+    transport = _SyncTransport(chunks, "xx-xxxxx-xx>\r\n")
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "unexpected-enable"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        session.begin_fresh_boundary()
+        session.wake_once()
+        session.finish_attach(
+            ConsoleCredentials("lab-user", "lab-pass", "lab-enable"),
+            timeout=1.0,
+        )
+        assert session.state is SessionState.USER_EXEC
+        assert session.sync_boundary_confirmed is True
+        assert transport.writes == ["\r"]
+        assert provider_calls == []
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    "boundary_response",
+    [
+        "xx-xxxxx-xx#\r\n",
+        "other-host>\r\n",
+        "xx-xxxxx-xx(config)#\r\n",
+        "rommon 1 >\r\n",
+        "switch: \r\n",
+        "Press RETURN to get started.\r\n",
+        f"{UNKNOWN}\r\nxx-xxxxx-xx>\r\n",
+        "xx-xxxxx-xx>\r\nUsername: ",
+        "",
+    ],
+)
+def test_fresh_boundary_rejects_mode_change_identity_change_and_abnormal_states(
+    boundary_response: str,
+) -> None:
+    _, chunks = _fixture("r93_c1000_unknown_command_assumption_189b.json")
+    transport = _SyncTransport(chunks, boundary_response)
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "unexpected-secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        session.begin_fresh_boundary()
+        session.wake_once()
+        assert transport.writes == ["\r"]
+        with pytest.raises(SessionError):
+            session.finish_attach(None, timeout=0.05)
+        assert provider_calls == []
+        assert transport.writes == ["\r"]
+        _assert_failed_lockout(session, transport, provider_calls)
+    finally:
+        session.close()
+
+
+def test_fresh_boundary_rejects_privileged_to_user_mode_downgrade() -> None:
+    transport = _SyncTransport(["R1#\r\n", "R1#\r\n"], "R1>\r\n")
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "unexpected-secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        assert session.state is SessionState.AWAITING_SYNC_CONFIRMATION
+        session.begin_fresh_boundary()
+        session.wake_once()
+        with pytest.raises(UnsafeConsoleState):
+            session.finish_attach(None, timeout=1.0)
+        assert provider_calls == []
+        assert transport.writes == ["\r"]
+        _assert_failed_lockout(session, transport, provider_calls)
+    finally:
+        session.close()
+
+
+def test_fresh_boundary_cannot_bypass_wake_or_retry_after_wake_failure() -> None:
+    _, chunks = _fixture("r93_c1000_unknown_command_assumption_189b.json")
+    transport = _SyncTransport(chunks, "xx-xxxxx-xx>\r\n")
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "unexpected-secret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        with pytest.raises(SessionStateError):
+            session.wake_once()
+        with pytest.raises(SessionStateError):
+            session.finish_attach(None, timeout=0.5)
+        with pytest.raises(SessionStateError):
+            session.confirm_initial_authentication()
+        assert transport.writes == []
+        assert provider_calls == []
+
+        session.begin_fresh_boundary()
+        with pytest.raises(SessionStateError):
+            session.finish_attach(None, timeout=0.5)
+        with pytest.raises(SessionStateError):
+            session.confirm_initial_authentication()
+        assert transport.writes == []
+
+        transport._queue.append("banner\r\n")
+        with pytest.raises(AmbiguousConsoleOutput):
+            session.wake_once()
+        assert transport.writes == []
+        assert provider_calls == []
+        _assert_failed_lockout(session, transport, provider_calls)
+    finally:
+        session.close()
+
+
+def test_confirm_initial_authentication_failure_locks_session_to_failed() -> None:
+    transport = _SyncTransport(["Username: "], "")
+    provider_calls: list[AuthPromptKind] = []
+
+    def provider(kind: AuthPromptKind) -> str:
+        provider_calls.append(kind)
+        return "bad\nsecret"
+
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=_Gate(),
+        credential_provider=provider,
+        timeout=1.0,
+        startup_quiet_seconds=0.05,
+    )
+    session.open(None, allow_silent=True)
+    try:
+        assert session.state is SessionState.AWAITING_AUTH_CONFIRMATION
+        with pytest.raises(SessionError):
+            session.confirm_initial_authentication()
+        assert provider_calls == [AuthPromptKind.USERNAME]
+        assert transport.writes == []
+        _assert_failed_lockout(session, transport, provider_calls)
+    finally:
+        session.close()
+
+
+def test_r93_fixture_provenance_records_missing_passive_report_without_false_aggregate_claim(
+) -> None:
+    meta = _load("r93_c1000_historical_189b.meta.json")
+    raw = _raw_fixture()
+    assumption = _assumption_fixture()
+
+    assert "only an aggregate" not in meta["note"]
+    assert "passive-report(2).json" in meta["note"]
+    assert "NOT aggregate-only" in meta["note"]
+    assert meta["field_report_filename"] == "passive-report(2).json"
+    assert meta["field_report_present_in_workspace"] is False
+    assert meta["real_structural_replay_performed"] is False
+    assert meta["synthetic_chunk_lengths"] is True
+    assert meta["synthetic_timing"] is True
+    assert meta["unknown_command_text_status"] == "HYPOTHESIS_ONLY"
+
+    assert raw["field_report_present_in_workspace"] is False
+    assert raw["real_structural_replay"] is False
+    assert raw["inferred_text_hypothesis"] is False
+    assert raw["synthetic_chunk_lengths"] is True
+    assert raw["synthetic_timing"] is True
+
+    assert assumption["field_report_present_in_workspace"] is False
+    assert assumption["real_structural_replay"] is False
+    assert assumption["inferred_text_hypothesis"] is True
+    assert assumption["synthetic_chunk_lengths"] is True
+    assert assumption["synthetic_timing"] is True

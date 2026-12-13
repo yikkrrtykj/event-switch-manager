@@ -68,7 +68,9 @@ class _BoundaryTransport:
 
 def _session(transport: _BoundaryTransport, timeout: float = 0.2) -> ConsoleSession:
     transport._queue = transport._initial
-    session = ConsoleSession(transport, timeout=timeout)
+    session = ConsoleSession(
+        transport, timeout=timeout, startup_quiet_seconds=0.05,
+    )
     return session
 
 
@@ -105,7 +107,7 @@ def test_incomplete_explicit_prompt_times_out_without_advancing() -> None:
         ConsoleQuery.VERSION: ("show version\nunterminated response",),
     })
     session = _session(transport, timeout=0.03)
-    session.open(None)
+    session.open(None, initial_timeout=0.2)
     with pytest.raises(ConsoleTimeout):
         session.query(ConsoleQuery.VERSION)
     assert transport.writes == ["show version\r"]

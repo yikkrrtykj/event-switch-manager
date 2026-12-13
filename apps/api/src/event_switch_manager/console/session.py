@@ -340,6 +340,13 @@ class ConsoleSession:
             return self._sync_boundary_confirmed
 
     @property
+    def _awaiting_fresh_boundary(self) -> bool:
+        return (
+            self._sync_expected_identity is not None
+            and not self._sync_boundary_confirmed
+        )
+
+    @property
     def authentication_confirmation_required(self) -> bool:
         with self._state_lock:
             return self._state is SessionState.AWAITING_AUTH_CONFIRMATION
@@ -666,22 +673,36 @@ class ConsoleSession:
                     deadline = min(deadline, now + max(0.0, remaining))
             pending_fn = getattr(self._transport, "pending_data", None)
             pending = bool(pending_fn()) if callable(pending_fn) else False
-            if not pending and last_data_at is not None and now - last_data_at >= quiet:
+            if (
+                not pending
+                and last_data_at is not None
+                and now - last_data_at >= quiet
+                and last_data_at + quiet <= deadline
+            ):
                 break
             if now >= deadline:
-                if pending:
+                if pending or last_data_at is not None:
                     raise ConsoleTimeout(
                         "initial terminal synchronization did not settle",
                     )
                 break
-            read_limit = max(0.001, min(0.05, deadline - now))
+            read_limit = min(0.05, deadline - now)
+            if last_data_at is not None:
+                read_limit = min(read_limit, quiet - (now - last_data_at))
+            read_limit = max(0.001, read_limit)
             chunk = self._transport.read_chunk(read_limit)
             if not chunk:
                 continue
-            synchronizer.feed(chunk)
+            chunk_at = time.monotonic()
+            try:
+                synchronizer.feed(chunk, at=chunk_at)
+            except SyncLimitExceeded as exc:
+                raise UnsafeConsoleState(
+                    "initial terminal synchronization limit exceeded",
+                ) from exc
             self._record_terminal_chunk(chunk)
             self._last_prompt_read_saw_data = True
-            last_data_at = time.monotonic()
+            last_data_at = chunk_at
 
         try:
             result = synchronizer.finalize()
@@ -743,6 +764,8 @@ class ConsoleSession:
             self._parser.reset()
             self._sync_expected_identity = result.prompt_identity
             self._sync_expected_mode = result.mode
+            self._sync_boundary_confirmed = False
+            self._sync_boundary_prompt_identity = None
             self._state = SessionState.AWAITING_SYNC_CONFIRMATION
             return
         raise UnsafeConsoleState("unrecognized initial terminal synchronization state")
@@ -757,13 +780,28 @@ class ConsoleSession:
                 raise SessionStateError(
                     "console is not awaiting initial authentication confirmation",
                 )
+            if self._awaiting_fresh_boundary:
+                raise SessionStateError(
+                    "historical sync boundary is not confirmed",
+                )
             if self._initial_auth_prompt is None:
                 raise UnsafeConsoleState("initial authentication prompt is missing")
-            self._state = SessionState.AUTHENTICATING
-            self._complete_attach(
-                _PromptRead("", None, self._initial_auth_prompt),
-                credentials,
-            )
+            try:
+                self._state = SessionState.AUTHENTICATING
+                self._complete_attach(
+                    _PromptRead("", None, self._initial_auth_prompt),
+                    credentials,
+                )
+            except Exception as exc:
+                self._record_failure(
+                    "authentication",
+                    getattr(exc, "code", type(exc).__name__),
+                    exc,
+                )
+                self._fail()
+                if isinstance(exc, SessionError):
+                    raise
+                raise SessionError("initial authentication failed") from exc
 
     def begin_fresh_boundary(self) -> None:
         """Switch a historical sync candidate into the strict command phase."""
@@ -776,8 +814,18 @@ class ConsoleSession:
                 raise LiveDeviceDisabled(
                     "fresh terminal boundary requires the lab runner",
                 )
-            if self._sync_expected_identity is None:
-                raise UnsafeConsoleState("historical sync identity is missing")
+            if (
+                self._sync_expected_identity is None
+                or self._sync_expected_mode is None
+            ):
+                exc = UnsafeConsoleState("historical sync identity is missing")
+                self._record_failure(
+                    "sync-boundary",
+                    getattr(exc, "code", type(exc).__name__),
+                    exc,
+                )
+                self._fail()
+                raise exc
             self._parser.reset()
             self._state = SessionState.AWAITING_PROMPT
             self._sync_boundary_confirmed = False
@@ -856,6 +904,17 @@ class ConsoleSession:
         read: _PromptRead,
         credentials: ConsoleCredentials | None,
     ) -> None:
+        if self._awaiting_fresh_boundary:
+            if read.auth is not None:
+                raise UnexpectedAuthPrompt(
+                    "authentication prompt during fresh terminal boundary",
+                )
+            if read.output.strip():
+                raise UnsafeConsoleState(
+                    "unexpected output during fresh terminal boundary",
+                )
+            self._bind_initial_prompt(read)
+            return
         attempts = 0
         auth_events = 0
         auth_deadline = time.monotonic() + self._auth_timeout
@@ -912,6 +971,10 @@ class ConsoleSession:
                 SessionState.AWAITING_RETURN,
             }:
                 raise SessionStateError("console session is not awaiting attach")
+            if self._awaiting_fresh_boundary and not self._wake_sent:
+                raise SessionStateError(
+                    "fresh terminal boundary requires wake before attach",
+                )
             try:
                 read = self._read_for_prompt(
                     timeout=min(
@@ -943,23 +1006,34 @@ class ConsoleSession:
                 raise LiveDeviceDisabled("wake is only available to the lab runner")
             if self._wake_sent:
                 raise UnsafeConsoleState("a wake CR was already sent")
-            # The operator confirmation may have taken time.  Re-check the
-            # terminal immediately before the only CR: tolerate bounded late
-            # CR/LF/whitespace, but never write over unknown data.
-            wake_deadline = time.monotonic() + max(
-                0.05, self._startup_quiet_seconds,
-            )
-            if not self._drain_pending_whitespace(wake_deadline):
-                raise AmbiguousConsoleOutput(
-                    "unknown terminal data before wake CR",
+            try:
+                # The operator confirmation may have taken time.  Re-check the
+                # terminal immediately before the only CR: tolerate bounded late
+                # CR/LF/whitespace, but never write over unknown data.
+                wake_deadline = time.monotonic() + max(
+                    0.05, self._startup_quiet_seconds,
                 )
-            if self._parser.has_unconsumed_non_whitespace:
-                raise AmbiguousConsoleOutput(
-                    "unknown parser data before wake CR",
+                if not self._drain_pending_whitespace(wake_deadline):
+                    raise AmbiguousConsoleOutput(
+                        "unknown terminal data before wake CR",
+                    )
+                if self._parser.has_unconsumed_non_whitespace:
+                    raise AmbiguousConsoleOutput(
+                        "unknown parser data before wake CR",
+                    )
+                self._send("\r", ConsoleSendOperation.WAKE)
+                self._wake_sent = True
+                self._state = SessionState.AWAITING_PROMPT
+            except Exception as exc:
+                self._record_failure(
+                    "wake",
+                    getattr(exc, "code", type(exc).__name__),
+                    exc,
                 )
-            self._send("\r", ConsoleSendOperation.WAKE)
-            self._wake_sent = True
-            self._state = SessionState.AWAITING_PROMPT
+                self._fail()
+                if isinstance(exc, SessionError):
+                    raise
+                raise SessionError("console wake failed") from exc
 
     def _enable(self, enable_password: str | None = None) -> None:
         self._state = SessionState.AUTHENTICATING
@@ -1001,12 +1075,22 @@ class ConsoleSession:
                 raise SessionError("enable failed") from exc
 
     def _bind_initial_prompt(self, read: _PromptRead) -> None:
+        if read.auth is not None:
+            raise UnexpectedAuthPrompt(
+                "authentication prompt cannot bind as an EXEC prompt",
+            )
         if read.prompt is None or read.mode is None:
             raise UnsafeConsoleState("console did not reach a safe EXEC mode")
         name = read.prompt[:-1].strip()
         if not name:
             raise UnsafeConsoleState("console prompt identity is empty")
         if self._sync_expected_identity is not None:
+            if self._sync_expected_mode is None:
+                raise UnsafeConsoleState("historical sync mode is missing")
+            if not self._wake_sent:
+                raise UnsafeConsoleState(
+                    "fresh terminal boundary requires wake CR",
+                )
             identity = prompt_identity_token(read.prompt, read.mode)
             if (
                 identity != self._sync_expected_identity

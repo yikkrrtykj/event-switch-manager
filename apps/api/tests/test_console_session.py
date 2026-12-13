@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from typing import cast
 
 import pytest
 
@@ -33,6 +34,7 @@ from event_switch_manager.console.session import (
     SessionCleanupError,
     SessionError,
     SessionState,
+    SessionStateError,
     UnexpectedAuthPrompt,
     UnexpectedConsolePrompt,
     UnsafeConsoleState,
@@ -493,6 +495,7 @@ def test_pagination_whitespace_drain_uses_one_deadline() -> None:
         _WhitespacePendingTransport(),
         lease_manager=ConsoleLeaseManager(),
         timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     session.open(None)
     started = time.monotonic()
@@ -806,7 +809,10 @@ def test_partial_response_bytes_counted_without_final_prompt() -> None:
         {"show version": chunk},
     )
     session = ConsoleSession(
-        transport, lease_manager=ConsoleLeaseManager(), timeout=0.2,
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     session.open(None)
     try:
@@ -859,7 +865,10 @@ def test_existing_exec_prompt_does_not_send_extra_cr() -> None:
 def test_ordinary_banner_is_not_startup_readiness() -> None:
     transport = _ScriptedTransport("Cisco IOS Software\r\n", {})
     session = ConsoleSession(
-        transport, lease_manager=ConsoleLeaseManager(), timeout=0.2,
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     with pytest.raises(SessionError):
         session.open(None, allow_silent=True)
@@ -968,7 +977,12 @@ def test_unknown_data_before_wake_cr_fails_closed() -> None:
         with pytest.raises((AmbiguousConsoleOutput, UnsafeConsoleState)):
             session.wake_once()
         assert transport.writes == []
-        assert session.state is SessionState.AWAITING_RETURN
+        assert cast(SessionState, session.state) is SessionState.FAILED
+        with pytest.raises(SessionStateError):
+            session.wake_once()
+        with pytest.raises(SessionStateError):
+            session.finish_attach(None, timeout=0.5)
+        assert transport.writes == []
     finally:
         session.close()
 

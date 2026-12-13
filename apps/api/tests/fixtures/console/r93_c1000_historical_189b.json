@@ -2,7 +2,12 @@
     "fixture_id":  "r93-c1000-historical-raw-structure-189b",
     "provenance":  "SYNTHETIC_STRUCTURAL_RECONSTRUCTION",
     "not_real_transcript":  true,
-    "note":  "Derived only from the uploaded 189-byte/59-chunk redacted structure; masks and per-chunk split lengths are synthetic, not a raw hardware transcript.",
+    "note":  "Structural mask reconstruction preserving the 189-byte/59-chunk/5-line shape. Original sanitized passive-report(2).json (which contains all 59 chunk records with length, offset_bytes, relative_seconds, and structural preview) is missing from this workspace, so per-chunk lengths and timing here are synthetic rather than real structural replay.",
+    "field_report_present_in_workspace":  false,
+    "real_structural_replay":  false,
+    "inferred_text_hypothesis":  false,
+    "synthetic_chunk_lengths":  true,
+    "synthetic_timing":  true,
     "aggregate":  {
                       "chunks":  59,
                       "bytes":  189,

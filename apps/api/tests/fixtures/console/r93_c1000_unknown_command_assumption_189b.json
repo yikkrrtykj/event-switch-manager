@@ -2,7 +2,12 @@
     "fixture_id":  "r93-c1000-unknown-command-assumption-189b",
     "provenance":  "SYNTHETIC_HYPOTHESIS",
     "not_real_transcript":  true,
-    "note":  "The error line is the known Cisco message hypothesized from the redacted structure; this is not evidence of the original command or transcript.",
+    "note":  "The error line is the known Cisco Unknown command message hypothesized from the redacted five-line structure; this is not evidence of the original command or transcript. Original sanitized passive-report(2).json (containing all 59 chunk lengths, offset_bytes, relative_seconds, and structural previews) is missing from this workspace, so per-chunk lengths and timing here are synthetic.",
+    "field_report_present_in_workspace":  false,
+    "real_structural_replay":  false,
+    "inferred_text_hypothesis":  true,
+    "synthetic_chunk_lengths":  true,
+    "synthetic_timing":  true,
     "aggregate":  {
                       "chunks":  59,
                       "bytes":  189,

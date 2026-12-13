@@ -1318,9 +1318,10 @@ def test_ambiguous_banner_is_not_treated_as_true_silence_or_woken() -> None:
         lab_gate=auth,
         completion_policy=LiveCompletionPolicy(quiet_seconds=0.01),
         timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     with pytest.raises(SessionError):
-        session.open(None, initial_timeout=0.05, allow_silent=True)
+        session.open(None, initial_timeout=0.15, allow_silent=True)
     assert session.transport_ever_opened
     assert serial.writes == []
 
@@ -1339,6 +1340,7 @@ def test_unsafe_initial_state_never_wakes_and_has_no_send() -> None:
         lab_gate=auth,
         completion_policy=LiveCompletionPolicy(quiet_seconds=0.01),
         timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     with pytest.raises(SessionError):
         session.open(None, initial_timeout=0.2, allow_silent=True)
@@ -1433,6 +1435,7 @@ def test_operator_gate_blocks_query_before_any_send(monkeypatch: pytest.MonkeyPa
         lab_gate=gate,
         completion_policy=LiveCompletionPolicy(quiet_seconds=0.01),
         timeout=1.0,
+        startup_quiet_seconds=0.05,
     )
     session.open(None, initial_timeout=0.2)
     try:
@@ -1568,6 +1571,7 @@ def test_operator_confirmation_time_is_not_query_execution_time(
         lab_gate=gate,
         completion_policy=LiveCompletionPolicy(quiet_seconds=0.01),
         timeout=1.0,
+        startup_quiet_seconds=0.05,
     )
     session.open(None, initial_timeout=0.2)
     gate.session = session
@@ -2325,14 +2329,99 @@ def test_c1000_historical_sync_to_real_observation_and_report(
     assert {
         "version", "inventory", "interfaces", "boot", "storage",
     } <= query_names
+    assert "license" not in query_names
+    assert "stack" not in query_names
     assert payload["observation"]["family"] == "catalyst-c1000"
     assert payload["observation"]["exact_pid"] == "C1000-16T-2G-L"
-    assert payload["observation"]["completeness"] in {"complete", "partial"}
-    assert payload["evidence"]["completeness"] in {"complete", "partial"}
+    assert payload["observation"]["completeness"] == "partial"
+    assert "version-model-missing" in payload["observation"]["unknown_fields"]
+    assert payload["evidence"]["completeness"] == "partial"
+    assert "version-model-missing" in payload["evidence"]["unknown_fields"]
+    assert payload["connection"]["observation_completeness"] == "partial"
+    assert payload["outcome"]["observation_completeness"] == "partial"
+    assert payload["outcome"]["hardware_verdict"] == "NOT_VERIFIED"
+    assert payload["evidence"]["hardware_verified"] is False
+    assert payload["evidence"]["deployment_approved"] is False
     assert payload["diagnostics"]["terminal"]["initial_sync"]["status"] == (
         "HISTORICAL_CANDIDATE"
     )
     assert payload["diagnostics"]["terminal"]["sync_boundary_confirmed"] is True
+
+
+@pytest.mark.parametrize(
+    "auth_prompt",
+    [
+        "Username: ",
+        "Password: ",
+    ],
+)
+def test_cli_historical_sync_fresh_boundary_auth_prompt_fails_closed_with_zero_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_prompt: str,
+) -> None:
+    from event_switch_manager.lab_runner import cli as lab_cli
+
+    fixture = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures"
+            / "console"
+            / "r93_c1000_unknown_command_assumption_189b.json"
+        ).read_text(encoding="utf-8"),
+    )
+
+    class HistoricalAuthSerial(FakeSerial):
+        def write(self, data: bytes) -> int:
+            self.writes.append(data)
+            if data == b"\r":
+                self.buffer += auth_prompt
+            return len(data)
+
+    port = _port()
+    discovery = _discovery(port)
+    serial = HistoricalAuthSerial(initial=fixture["full_text"])
+    metadata = LabBuildMetadata("a" * 40, "b" * 64, "test", True, True)
+    monkeypatch.setattr(LabBuildMetadata, "load", classmethod(lambda _cls: metadata))
+    monkeypatch.setattr(lab_cli, "discover_serial_ports", lambda: discovery)
+    provider_calls: list[object] = []
+
+    def provider(kind: object) -> str:
+        provider_calls.append(kind)
+        return "unexpected-secret"
+
+    monkeypatch.setattr(lab_cli, "_lab_credential", provider)
+    monkeypatch.setattr(
+        lab_cli,
+        "_confirm",
+        lambda prompt, **_kwargs: "enable" not in prompt.casefold(),
+    )
+    monkeypatch.setattr(
+        lab_cli,
+        "AuthorizedSerialTransport",
+        lambda auth, parameters=None: AuthorizedSerialTransport(
+            auth,
+            discovery=lambda: discovery,
+            serial_factory=lambda _port, _params: serial,
+        ),
+    )
+    exit_code = lab_cli.run_experiment(argparse.Namespace(
+        target="c1000",
+        com="COM3",
+        ttl_minutes=5.0,
+        output_dir=str(tmp_path),
+    ))
+    assert exit_code != 0
+    assert provider_calls == []
+    assert serial.writes == [b"\r"]
+    report = next(tmp_path.glob("experiment-*/console-lab-report.json"))
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["connection"]["sync_candidate"] is True
+    assert payload["connection"]["sync_boundary_confirmed"] is False
+    assert payload["connection"]["readonly_queries_completed"] is False
+    assert payload["outcome"]["experiment_verdict"] == "FAILED_OR_CANCELLED"
+    assert payload["cleanup"]["status"] == "RELEASED"
+    assert payload["diagnostics"]["primary_failure"]["code"] == "UnexpectedAuthPrompt"
 
 
 def test_cli_initial_auth_prompt_requires_confirmation_before_credentials(
