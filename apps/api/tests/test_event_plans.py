@@ -745,3 +745,61 @@ def test_revision_validation_uses_current_asset_registry(tmp_path: Path) -> None
         repeated = client.post(url, json=planned)
         assert repeated.status_code == 200
         assert repeated.json() == current
+
+
+def test_duplicate_management_ip_reports_original_assignment_index() -> None:
+    raw = {
+        "schema_version": 1,
+        "event_id": uid(10),
+        "assignments": [
+            {"id": uid(1), "hostname": "SW-0", "role": "access"},
+            {
+                "id": uid(2), "hostname": "SW-1", "role": "access",
+                "management_ip": "192.168.10.20",
+            },
+            {
+                "id": uid(3), "hostname": "SW-2", "role": "access",
+                "management_ip": "192.168.10.20",
+            },
+        ],
+    }
+    issues = validate_plan(EventPlan.model_validate(raw))
+    duplicates = [
+        issue for issue in issues
+        if issue.code == "duplicate" and "192.168.10.20" in issue.message
+    ]
+    assert [issue.path for issue in duplicates] == ["assignments.2"]
+
+
+def test_batched_identity_checks_detect_cross_event_and_serial_conflicts(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(database_path=tmp_path / "batched-identities.sqlite3")
+    with TestClient(create_app(settings), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        first = client.post(f"{API}/events", json={"name": "First"}).json()["id"]
+        second = client.post(f"{API}/events", json={"name": "Second"}).json()["id"]
+        saved = client.post(f"{API}/events/{first}/plan-revisions", json={
+            "schema_version": 1,
+            "event_id": first,
+            "physical_devices": [
+                {"id": uid(1), "vendor": "cisco", "verified_serial": "SER-BATCH-1"},
+            ],
+            "assignments": [
+                {"id": uid(2), "hostname": "Core-1", "role": "core"},
+            ],
+        })
+        assert saved.status_code == 200
+        conflict = client.post(f"{API}/events/{second}/plan-revisions", json={
+            "schema_version": 1,
+            "event_id": second,
+            "physical_devices": [
+                {"id": uid(3), "vendor": "cisco", "verified_serial": "SER-BATCH-1"},
+            ],
+            "assignments": [
+                {"id": uid(2), "hostname": "Core-2", "role": "core"},
+            ],
+        })
+        assert conflict.status_code == 422
+        assert {item["code"] for item in conflict.json()["detail"]} >= {
+            "assignment_event", "physical_identity",
+        }

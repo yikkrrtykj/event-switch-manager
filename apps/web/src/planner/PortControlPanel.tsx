@@ -177,8 +177,7 @@ export function MembershipControlNotice({ membership, targets }: {
   </div>
 }
 
-function reviewRows(policy: PortControlPolicy, rows: ControlReviewRow[], targets: CapabilityTarget[]) {
-  const { t } = useMessages()
+function reviewRows(t: Translator, policy: PortControlPolicy, rows: ControlReviewRow[], targets: CapabilityTarget[]) {
   return rows.map((row, index) => {
     const target = targets.find((item) => item.key === row.targetKey)
     const field = policy.fields[row.fieldKey]?.field
@@ -300,7 +299,7 @@ export function ControlPolicyPanel({ policy, targets }: {
         <th scope="col">{t('controlPolicyCandidate')}</th>
         <th scope="col">{t('controlPolicyControl')}</th>
         <th scope="col">{t('controlPolicyReason')}</th>
-      </tr></thead><tbody>{reviewRows(policy, policy.review, targets)}</tbody></Table>
+      </tr></thead><tbody>{reviewRows(t, policy, policy.review, targets)}</tbody></Table>
       : <p className="muted">{t('controlPolicyEmpty')}</p>}
     <Preserved policy={policy} targets={targets} />
     <p className="port-control-note">{t('controlPolicyBlockedNote')}</p>
@@ -337,7 +336,7 @@ export function ControlReview({ policy, targets }: {
         <th scope="col">{t('controlPolicyCandidate')}</th>
         <th scope="col">{t('controlPolicyControl')}</th>
         <th scope="col">{t('controlPolicyReason')}</th>
-      </tr></thead><tbody>{reviewRows(policy, policy.review, targets)}</tbody></Table>
+      </tr></thead><tbody>{reviewRows(t, policy, policy.review, targets)}</tbody></Table>
       : <p className="muted">{t('controlReviewEmpty')}</p>}
     <Preserved policy={policy} targets={targets} />
     <p className="port-control-note">{t('controlPolicyPreservedNote')}</p>

@@ -48,6 +48,7 @@ import type {
   ConfigurationAssembly,
 } from './configAssembly'
 import {
+  MANAGEMENT_PROBLEM_KEYS,
   fetchManagementReview,
   parseManagementError,
   validateManagementReview,
@@ -105,6 +106,7 @@ type AssemblyView =
 
 type ManagementView =
   | { kind: 'loading' }
+  | { kind: 'na'; reason: 'platform-not-supported' }
   | { kind: 'invalid'; problems: string[]; review?: ManagementReview }
   | { kind: 'error'; error: PreviewError }
   | { kind: 'ready'; review: ManagementReview }
@@ -252,6 +254,12 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
   const bundleSequence = useRef(0)
   const bundleController = useRef<AbortController | null>(null)
 
+  useEffect(() => () => {
+    bundleSequence.current += 1
+    bundleController.current?.abort()
+    bundleController.current = null
+  }, [])
+
   useEffect(() => {
     const controller = new AbortController()
     const sequence = ++requestSequence.current
@@ -329,39 +337,46 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
     const controller = new AbortController()
     const sequence = ++requestSequence.current
     const binding: PreviewBinding = { eventId: event.id, revision, assignment }
+    const managementSupported =
+      assignment.family === 'catalyst-9300' || assignment.family === 'catalyst-9200'
     setL2({ kind: 'loading' })
     setL3(assignment.isCore ? { kind: 'loading' } : { kind: 'na', reason: 'non-core' })
     setAssembly({ kind: 'loading' })
-    setManagement({ kind: 'loading' })
+    setManagement(
+      managementSupported
+        ? { kind: 'loading' }
+        : { kind: 'na', reason: 'platform-not-supported' },
+    )
     void (async () => {
-      const [l2Result, l3Result] = await Promise.allSettled([
+      const [l2Result, l3Result, assemblyResult, managementResult] = await Promise.allSettled([
         loadL2(binding, controller.signal),
-        assignment.isCore ? loadL3(binding, controller.signal) : Promise.resolve<L3View>({ kind: 'na', reason: 'non-core' }),
-      ])
-      if (controller.signal.aborted || sequence !== requestSequence.current) return
-      if (l2Result.status === 'fulfilled' && l2Result.value) setL2(l2Result.value)
-      else if (l2Result.status === 'rejected' && !isAbort(l2Result.reason)) {
-        setL2({ kind: 'error', error: parsePreviewError(l2Result.reason) })
-      }
-      if (l3Result.status === 'fulfilled' && l3Result.value) setL3(l3Result.value)
-      else if (l3Result.status === 'rejected' && !isAbort(l3Result.reason)) {
-        setL3({ kind: 'error', error: parsePreviewError(l3Result.reason) })
-      }
-      const [assemblyResult, managementResult] = await Promise.allSettled([
+        assignment.isCore
+          ? loadL3(binding, controller.signal)
+          : Promise.resolve<L3View>({ kind: 'na', reason: 'non-core' }),
         fetchConfigAssembly(
           binding.eventId, binding.revision.id, binding.assignment.assignmentId,
           controller.signal,
         ),
-        fetchManagementReview(
-          binding.eventId, binding.revision.id, binding.assignment.assignmentId,
-          controller.signal,
-        ),
+        managementSupported
+          ? fetchManagementReview(
+            binding.eventId, binding.revision.id, binding.assignment.assignmentId,
+            controller.signal,
+          )
+          : Promise.resolve<ManagementReview | null>(null),
       ])
       if (controller.signal.aborted || sequence !== requestSequence.current) return
+      const l2View = l2Result.status === 'fulfilled' ? l2Result.value : null
+      const l3View = l3Result.status === 'fulfilled' ? l3Result.value : null
+      if (l2View) setL2(l2View)
+      else if (l2Result.status === 'rejected' && !isAbort(l2Result.reason)) {
+        setL2({ kind: 'error', error: parsePreviewError(l2Result.reason) })
+      }
+      if (l3View) setL3(l3View)
+      else if (l3Result.status === 'rejected' && !isAbort(l3Result.reason)) {
+        setL3({ kind: 'error', error: parsePreviewError(l3Result.reason) })
+      }
       if (assemblyResult.status === 'fulfilled') {
         const value = assemblyResult.value
-        const l2View = l2Result.status === 'fulfilled' ? l2Result.value : null
-        const l3View = l3Result.status === 'fulfilled' ? l3Result.value : null
         const trust: AssemblyTrustInputs = {
           l2: trustedL2(l2View),
           l3: trustedL3(l3View),
@@ -374,19 +389,21 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
       } else if (!isAbort(assemblyResult.reason)) {
         setAssembly({
           kind: 'error',
-          error: parseAssemblyError(assemblyResult.reason) as PreviewError,
+          error: parseAssemblyError(assemblyResult.reason),
         })
       }
-      if (managementResult.status === 'fulfilled') {
+      if (!managementSupported) {
+        setManagement({ kind: 'na', reason: 'platform-not-supported' })
+      } else if (managementResult.status === 'fulfilled' && managementResult.value) {
         const review = managementResult.value
         const problems = validateManagementReview(review, binding)
         setManagement(problems.length
           ? { kind: 'invalid', problems }
           : { kind: 'ready', review })
-      } else if (!isAbort(managementResult.reason)) {
+      } else if (managementResult.status === 'rejected' && !isAbort(managementResult.reason)) {
         setManagement({
           kind: 'error',
-          error: parseManagementError(managementResult.reason) as PreviewError,
+          error: parseManagementError(managementResult.reason),
         })
       }
     })().catch((failure: unknown) => {
@@ -399,9 +416,11 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
   }, [event.id, revision, assignments, assignmentId, previewAttempt])
 
   const selectedAssignment = assignments.find((item) => item.assignmentId === assignmentId)
-  const loading = stage.startsWith('loading') || l2.kind === 'loading' || l3.kind === 'loading'
-  const bundleLoading = loading || assembly.kind === 'loading' ||
-    management.kind === 'loading'
+  const hasSelection = Boolean(revision && selectedAssignment)
+  const loading = stage.startsWith('loading') ||
+    (hasSelection && (l2.kind === 'loading' || l3.kind === 'loading'))
+  const bundleLoading = loading ||
+    (hasSelection && (assembly.kind === 'loading' || management.kind === 'loading'))
   const bundlePreviewBroken = [l2, l3, assembly, management].some(
     (view) => view.kind === 'invalid' || view.kind === 'error',
   )
@@ -484,12 +503,12 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
 
   function retry() {
     invalidatePreview()
-    if (stage !== 'ready' || !revisions) setBootAttempt((value) => value + 1)
+    if (stage !== 'ready' || !revisions || !revisionId) setBootAttempt((value) => value + 1)
     else if (!revision) setRevisionAttempt((value) => value + 1)
     else setPreviewAttempt((value) => value + 1)
   }
 
-  return <main id="main" className="shell screen cisco-preview">
+  return <main id="main" tabIndex={-1} className="shell screen cisco-preview">
     <div className="page-head">
       <div>
         <p className="breadcrumb">{event.name} <span aria-hidden="true">/</span> {t('ciscoPreview')}</p>
@@ -646,7 +665,15 @@ function trustedL3(view: L3View | null | undefined): AssemblyL3Trust | null {
 
 async function loadL2(binding: PreviewBinding, signal: AbortSignal): Promise<L2View | null> {
   try {
-    const report = await fetchL2Validation(binding.eventId, binding.revision.id, binding.assignment.assignmentId, signal)
+    const [reportResult, intentResult] = await Promise.allSettled([
+      fetchL2Validation(binding.eventId, binding.revision.id, binding.assignment.assignmentId, signal),
+      fetchL2Intent(binding.eventId, binding.revision.id, binding.assignment.assignmentId, signal),
+    ])
+    if (reportResult.status === 'rejected') {
+      if (isAbort(reportResult.reason)) return null
+      return { kind: 'error', error: parsePreviewError(reportResult.reason) }
+    }
+    const report = reportResult.value
     const problems = validateL2Report(report, binding)
     if (problems.length) return { kind: 'invalid', problems, report }
     let document: L2CandidateDocument | null = null
@@ -654,13 +681,14 @@ async function loadL2(binding: PreviewBinding, signal: AbortSignal): Promise<L2V
     let intent: L2Intent | null = null
     let intentError: L2Problem[] = []
     let intentFailure: PreviewError | undefined
-    try {
-      const preview = await fetchL2Intent(binding.eventId, binding.revision.id, binding.assignment.assignmentId, signal)
+    if (intentResult.status === 'fulfilled') {
+      const preview = intentResult.value
       intentError = validateL2Intent(preview, report, binding)
       if (!intentError.length) intent = preview
-    } catch (failure) {
-      if (isAbort(failure)) return null
-      intentFailure = parsePreviewError(failure)
+    } else if (!isAbort(intentResult.reason)) {
+      intentFailure = parsePreviewError(intentResult.reason)
+    } else {
+      return null
     }
     if (canLoadL2Candidates(report)) {
       try {
@@ -916,11 +944,19 @@ function ManagementFacts({ review }: { review: ManagementReview }) {
       </dd></div>
       <div><dt>{t('ciscoManagementCredential')}</dt><dd>
         {credential.present ? t('ciscoManagementCredentialPresent') : t('ciscoManagementCredentialMissing')}
-        {' · '}
-        {credential.event_scoped ? t('ciscoManagementCredentialEventScoped') : t('ciscoManagementCredentialCrossEvent')}
+        {credential.present && <>
+          {' · '}
+          {credential.event_scoped ? t('ciscoManagementCredentialEventScoped') : t('ciscoManagementCredentialCrossEvent')}
+        </>}
         <span className="muted"> · {t('ciscoManagementSecretNotAvailable')} · {t('ciscoManagementProvider')}</span>
       </dd></div>
-      <div><dt>{t('ciscoManagementEvidence')}</dt><dd>{t('ciscoManagementEvidencePending')} · <code>{intent.evidence_registry_id}</code></dd></div>
+      <div><dt>{t('ciscoManagementEvidence')}</dt><dd>{t(
+        intent.evidence_status === 'REVIEWED'
+          ? 'ciscoManagementEvidenceReviewed'
+          : intent.evidence_status === 'PARTIAL'
+            ? 'ciscoManagementEvidencePartial'
+            : 'ciscoManagementEvidencePending',
+      )} · <code>{intent.evidence_registry_id}</code></dd></div>
     </dl>
     <p className="cisco-partial-note" role="status">
       {t('ciscoManagementSafety')} {t('ciscoManagementCredentialMetadataOnly')}
@@ -969,6 +1005,13 @@ function ManagementFacts({ review }: { review: ManagementReview }) {
 function ManagementPanel({ view }: { view: ManagementView }) {
   const { t } = useMessages()
   if (view.kind === 'loading') return <Loading>{t('ciscoLoadingReview')}</Loading>
+  if (view.kind === 'na') return <section className="panel cisco-management" aria-label={t('ciscoManagementTitle')}>
+    <div className="section-head">
+      <h2>{t('ciscoManagementTitle')}</h2>
+      <Badge tone="neutral">{t('ciscoStatusNotApplicable')}</Badge>
+    </div>
+    <p className="cisco-na" role="status">{t('ciscoManagementNotApplicable')}</p>
+  </section>
   if (view.kind === 'error') return <section className="panel cisco-error" aria-label={t('ciscoManagementTitle')} role="alert">
     <h2>{t('ciscoManagementTitle')}</h2>
     <p>{t(previewErrorKey(view.error))}</p>
@@ -979,7 +1022,7 @@ function ManagementPanel({ view }: { view: ManagementView }) {
     <h2>{t('ciscoManagementTitle')}</h2>
     <h3>{t('ciscoDataInconsistent')}</h3>
     <p>{t('ciscoDataInconsistentHelp')}</p>
-    <ProblemList problems={view.problems} keys={{}} />
+    <ProblemList problems={view.problems} keys={MANAGEMENT_PROBLEM_KEYS} />
     {view.review && <ManagementFacts review={view.review} />}
   </section>
   return <section className="panel cisco-management" aria-label={t('ciscoManagementTitle')}>

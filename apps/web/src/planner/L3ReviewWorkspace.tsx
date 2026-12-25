@@ -157,7 +157,7 @@ export function L3ReviewWorkspace({ event, navigate }: { event: EventRecord; nav
     else setValidationAttempt((value) => value + 1)
   }
 
-  return <main id="main" className="shell screen l3-review">
+  return <main id="main" tabIndex={-1} className="shell screen l3-review">
     <div className="page-head">
       <div>
         <p className="breadcrumb">{event.name} <span aria-hidden="true">/</span> {t('l3Review')}</p>
@@ -165,7 +165,7 @@ export function L3ReviewWorkspace({ event, navigate }: { event: EventRecord; nav
         <div className="status-strip">
           <Badge tone="neutral">{t('l3ReadOnly')}</Badge>
           <Badge tone="warning">{t('hardwareNotVerified')}</Badge>
-          {report && <Badge tone={unreviewedRegistry ? 'warning' : 'success'}>
+          {report && !reportProblems && <Badge tone={unreviewedRegistry ? 'warning' : 'success'}>
             {t(unreviewedRegistry ? 'l3ProductionScopeOnly' : 'l3ProductionScope')}
           </Badge>}
           {unreviewedRegistry && <Badge tone="warning">{t('l3UnreviewedRegistry')}</Badge>}

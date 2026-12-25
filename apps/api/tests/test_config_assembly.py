@@ -23,6 +23,7 @@ from event_switch_manager.planning.config_assembly import (
     AssemblySectionStatus,
     ConfigurationAssembly,
     assembly_fingerprint,
+    build_config_assembly,
     evaluate_cross_layer_checks,
 )
 from event_switch_manager.planning.layer2_cli_candidates import (
@@ -685,3 +686,33 @@ def test_assembly_is_deterministic(client: TestClient) -> None:
     body = ConfigurationAssembly.model_validate(first.json())
     assert body.assembly_fingerprint == assembly_fingerprint(body)
     assert body.completeness.complete is False
+
+
+def test_zero_port_device_keeps_device_l2_sections_applicable() -> None:
+    plan = c9200_candidate_plan("00000000-0000-0000-0000-000000000099")
+    plan["physical_interfaces"] = []
+    plan["port_channels"] = []
+    plan["links"] = []
+    plan["transit"] = None
+    assignment_id = _assignment(plan)
+    bundle = _trusted_bundle(plan, assignment_id)
+    assembly = build_config_assembly(
+        bundle["revision"],
+        bundle["l2_intent"],
+        bundle["l2_preview"],
+        bundle["l2_document"],
+        bundle["l2_report"],
+        bundle["l3_intent"],
+        bundle["l3_document"],
+        bundle["l3_report"],
+        UUID(assignment_id),
+    )
+    for section_id in ("vlan-definitions", "stp-vtp"):
+        section = _section(assembly, section_id)
+        assert section.required is True
+        assert section.applicability.value == "APPLICABLE"
+    for section_id in ("physical-interfaces", "access-trunk-vlans"):
+        section = _section(assembly, section_id)
+        assert section.required is False
+        assert section.applicability.value == "NOT_APPLICABLE"
+        assert section.status is AssemblySectionStatus.NOT_APPLICABLE

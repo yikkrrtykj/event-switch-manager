@@ -399,6 +399,13 @@ export function reviewErrorKey(error: ReviewError): MessageKey {
   return 'l3ReviewNetworkError'
 }
 
+function exactPidOf(device: RecordValue | undefined): string | null {
+  if (!device || device.vendor !== 'cisco') return null
+  if (typeof device.model !== 'string' || !device.model) return null
+  if (typeof device.verified_serial !== 'string' || !device.verified_serial) return null
+  return device.model.toUpperCase()
+}
+
 export function coreAssignments(plan: Plan): CoreAssignment[] {
   const devices = new Map(records(plan, 'physical_devices').map((device) => [String(device.id), device] as const))
   const stacks = new Map(records(plan, 'stacks').map((stack) => [String(stack.assignment_id), stack] as const))
@@ -410,15 +417,19 @@ export function coreAssignments(plan: Plan): CoreAssignment[] {
     const software = deviceOrObject(assignment.software)
     const stack = stacks.get(String(assignment.id))
     const members = stack ? objectArray(stack.members) : []
-    const identity = members.length ? `stack:${members.length}` : 'standalone'
+    const identity = !members.length
+      ? 'standalone'
+      : members.every((member) => exactPidOf(devices.get(String(member.physical_device_id ?? ''))) !== null)
+        ? 'resolved'
+        : 'unresolved'
     return [{
       assignmentId: String(assignment.id), hostname: String(assignment.hostname ?? ''),
       family: assignment.family === null || assignment.family === undefined ? null : String(assignment.family),
       physicalDeviceId, pid: device.model === null || device.model === undefined ? null : String(device.model),
       verifiedSerial: device.verified_serial === null || device.verified_serial === undefined
         ? null : String(device.verified_serial),
-      image: software.image === undefined ? null : String(software.image),
-      license: software.license === undefined ? null : String(software.license),
+      image: software.image === null || software.image === undefined ? null : String(software.image),
+      license: software.license === null || software.license === undefined ? null : String(software.license),
       stackIdentity: identity, assignment,
     } satisfies CoreAssignment]
   })

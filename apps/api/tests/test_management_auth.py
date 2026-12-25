@@ -1,4 +1,4 @@
-﻿"""CIS-04B management/SSHv2/authentication tests."""
+"""CIS-04B management/SSHv2/authentication tests."""
 
 from __future__ import annotations
 
@@ -700,4 +700,93 @@ def test_legacy_four_evidence_isolated_fixture_still_validates(
     )
     assert reviews_module.review_status("mgmt-9300-ssh-version-v1") == (
         "DOCUMENT-SYNTAX-REVIEWED"
+    )
+
+
+def test_management_api_rejects_chunked_transfer_encoding(
+    client: TestClient,
+) -> None:
+    event_id = _event(client, "chunked management")
+    plan, core = _plan_with_management(event_id)
+    revision = _save(client, event_id, plan)
+    base = (
+        API + f"/events/{event_id}/plan-revisions/{revision['id']}"
+        f"/assignments/{core['id']}"
+    )
+    response = client.request(
+        "GET",
+        base + "/management-intent",
+        headers={"Transfer-Encoding": "chunked"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == {
+        "reason_code": "undeclared-input",
+        "fields": ["request-body"],
+    }
+
+
+def test_read_only_api_routes_are_sync_functions() -> None:
+    import inspect
+
+    from event_switch_manager import (
+        config_assembly_api,
+        l2_validation_api,
+        layer3_api,
+        layer3_cli_api,
+        management_api,
+    )
+
+    for handler in (
+        management_api.read_management_intent,
+        management_api.read_management_cli_candidates,
+        management_api.read_management_cli_validation,
+        l2_validation_api.read_l2_cli_validation,
+        layer3_api.read_layer3_intent,
+        layer3_cli_api.read_l3_cli_candidates,
+        layer3_cli_api.read_l3_cli_validation,
+        config_assembly_api.read_config_assembly_preview,
+        config_assembly_api.read_cisco_review_bundle,
+    ):
+        assert not inspect.iscoroutinefunction(handler), handler.__name__
+
+
+def test_management_intent_picks_matching_subnet_and_blocks_ssh_reachability() -> None:
+    event_id = "00000000-0000-0000-0000-000000000099"
+    plan, core = _plan_with_management(event_id)
+    plan["subnets"].insert(0, {
+        "id": str(uuid4()),
+        "vlan": plan["management_vlan"],
+        "network": "10.250.10.0/24",
+    })
+    _revision, _l2, intent = _intent(plan, core["id"])
+    assert intent.reachability.management_subnet == "192.168.10.0/24"
+    assert intent.reachability.status == "PLANNED"
+    assert "management-reachability-not-validated" not in intent.ssh_policy.reason_codes
+
+    outside_plan, outside_core = _plan_with_management(event_id)
+    outside_core["management_ip"] = "10.255.10.99"
+    _rev2, _l2_2, outside_intent = _intent(outside_plan, outside_core["id"])
+    assert outside_intent.reachability.status == "BLOCKED"
+    assert "management-ip-outside-management-subnet" in (
+        outside_intent.reachability.reason_codes
+    )
+    assert "management-reachability-not-validated" in (
+        outside_intent.ssh_policy.reason_codes
+    )
+
+    novlan_plan, novlan_core = _plan_with_management(event_id)
+    novlan_plan["management_vlan"] = 999
+    novlan_revision, novlan_l2, _ignored = _intent(novlan_plan, novlan_core["id"])
+    novlan_l2_missing = novlan_l2.model_copy(update={
+        "vlans": tuple(vlan for vlan in novlan_l2.vlans if vlan.vlan_id != 999),
+    })
+    from event_switch_manager.planning.management_intent import build_management_intent
+
+    novlan_intent = build_management_intent(
+        novlan_revision, novlan_l2_missing, UUID(novlan_core["id"]),
+    )
+    assert novlan_intent.reachability.status == "BLOCKED"
+    assert "management-vlan-not-declared" in novlan_intent.reachability.reason_codes
+    assert "management-reachability-not-validated" in (
+        novlan_intent.ssh_policy.reason_codes
     )

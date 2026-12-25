@@ -16,13 +16,12 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from .api import DatabaseSession, find_event
+from .api import DatabaseSession
 from .domain import DeviceRole
-from .plan_api import revision_and_baseline
 from .planning.layer3_cli_candidates import (
     CandidateStatus,
     L3CandidateDocument,
@@ -43,85 +42,21 @@ from .planning.layer3_cli_validation import (
 from .planning.layer3_command_evidence import CommandEvidenceRegistry
 from .planning.layer3_intent import L3DeviceIntent, Layer3Intent, build_layer3_intent
 from .planning.layer3_registry_selection import select_l3_registry
-from .planning.plan import PlanRevision, canonical_plan, plan_hash
+from .planning.plan import PlanRevision, plan_hash
+from .read_only_api import (
+    RawRequestBody,
+    api_conflict,
+    api_not_found,
+    load_revisions_or_error,
+    reject_undeclared_request,
+    require_event_or_404,
+    verify_revision_binding,
+)
 
 router = APIRouter(prefix="/api/v1/events/{event_id}")
 
 VALIDATION_SCOPE_HEADER = "X-Validation-Scope"
 _FULL_SCOPE = "full"
-_EVENT_NOT_FOUND_DETAIL = "Event not found"
-_REVISION_NOT_FOUND_DETAIL = "Plan revision not found"
-_REFUSED_HEADERS = ("if-match", "if-none-match")
-
-
-def _error(
-    status_code: int,
-    *,
-    reason_code: str,
-    stage: str,
-    **extra: object,
-) -> HTTPException:
-    detail: dict[str, object] = {"reason_code": reason_code, "stage": stage}
-    detail.update(extra)
-    return HTTPException(status_code=status_code, detail=detail)
-
-
-def _not_found(reason_code: str, stage: str) -> HTTPException:
-    return _error(404, reason_code=reason_code, stage=stage)
-
-
-def _conflict(
-    reason_code: str,
-    stage: str,
-    **extra: object,
-) -> HTTPException:
-    return _error(409, reason_code=reason_code, stage=stage, **extra)
-
-
-def _reject_undeclared(request: Request, body: bytes) -> None:
-    fields = sorted(request.query_params.keys())
-    fields.extend(
-        name for name in _REFUSED_HEADERS if name in request.headers
-    )
-    if body:
-        fields.append("request-body")
-    if fields:
-        raise HTTPException(
-            status_code=400,
-            detail={"reason_code": "undeclared-input", "fields": fields},
-        )
-
-
-def _require_event(session: Session, event_id: UUID) -> None:
-    try:
-        find_event(session, event_id)
-    except HTTPException as exc:
-        if exc.status_code == 404 and exc.detail == _EVENT_NOT_FOUND_DETAIL:
-            raise _not_found("event-not-found", "event") from None
-        raise
-
-
-def _load_revisions(
-    session: Session,
-    event_id: UUID,
-    revision_id: UUID,
-) -> tuple[PlanRevision, PlanRevision | None]:
-    try:
-        revision, baseline = revision_and_baseline(event_id, revision_id, session)
-    except HTTPException as exc:
-        if exc.status_code == 404 and exc.detail == _REVISION_NOT_FOUND_DETAIL:
-            raise _not_found("saved-revision-not-found", "revision") from None
-        raise
-    except ValidationError:
-        raise _conflict("revision-document-invalid", "revision") from None
-    return revision, baseline
-
-
-def _verify_revision(revision: PlanRevision, event_id: UUID, stage: str) -> None:
-    if plan_hash(canonical_plan(revision.plan)) != revision.content_hash:
-        raise _conflict("revision-canonical-hash-mismatch", stage)
-    if revision.plan.event_id != event_id:
-        raise _conflict("revision-event-mismatch", stage)
 
 
 def _rebuild_intent(
@@ -131,7 +66,7 @@ def _rebuild_intent(
     try:
         return build_layer3_intent(revision, baseline)
     except ValidationError:
-        raise _conflict("layer3-intent-build-failed", "intent") from None
+        raise api_conflict("layer3-intent-build-failed", "intent") from None
 
 
 def _eligible_device(
@@ -146,10 +81,10 @@ def _eligible_device(
         None,
     )
     if device is None:
-        raise _not_found("assignment-not-found", "assignment")
+        raise api_not_found("assignment-not-found", "assignment")
     identity = device.identity
     if identity.role is not DeviceRole.CORE or identity.vendor != "cisco":
-        raise _conflict(
+        raise api_conflict(
             "assignment-not-eligible-for-l3-cli", "assignment",
         )
     return device
@@ -171,13 +106,13 @@ def _build_document(
             baseline=baseline,
         )
     except RenderBindingError as exc:
-        raise _conflict(
+        raise api_conflict(
             "renderer-binding-failure",
             "renderer",
             failures=[exc.reason_code],
         ) from None
     except RenderTargetNotFound:
-        raise _not_found("assignment-not-found", "renderer") from None
+        raise api_not_found("assignment-not-found", "renderer") from None
 
 
 def _expected_source(
@@ -226,7 +161,7 @@ def _validate(
         )
     except ValidationIntegrityError as exc:
         failures = [exc.reason_code, *exc.reasons]
-        raise _conflict(
+        raise api_conflict(
             "validation-integrity-failure",
             "validation",
             failures=failures,
@@ -311,7 +246,7 @@ def _require_report_integrity(
     if report.safety.deployment_artifact is not None:
         problems.append("safety-deployment-artifact")
     if problems:
-        raise _conflict(
+        raise api_conflict(
             "validation-integrity-failure",
             "validation",
             failures=sorted(set(problems)),
@@ -319,7 +254,7 @@ def _require_report_integrity(
     document_ids = [item.candidate_id for item in document.candidates]
     report_ids = [item.candidate_id for item in report.candidates]
     if document_ids != report_ids:
-        raise _conflict(
+        raise api_conflict(
             "validation-integrity-failure",
             "validation",
             failures=["candidate-set-mismatch"],
@@ -331,14 +266,14 @@ def _candidate_document_allowed(
     report: L3ValidationReport,
 ) -> None:
     if document.summary.total == 0:
-        raise _conflict(
+        raise api_conflict(
             "candidate-document-not-reviewable",
             "candidate",
             failures=["empty-candidate-document"],
         )
     by_id = {item.candidate_id: item for item in report.candidates}
     if len(by_id) != len(report.candidates):
-        raise _conflict(
+        raise api_conflict(
             "candidate-document-not-reviewable",
             "candidate",
             failures=["duplicate-report-candidate"],
@@ -346,13 +281,13 @@ def _candidate_document_allowed(
     for candidate in document.candidates:
         validation = by_id.get(candidate.candidate_id)
         if validation is None:
-            raise _conflict(
+            raise api_conflict(
                 "candidate-document-not-reviewable",
                 "candidate",
                 failures=["candidate-not-in-report"],
             )
         if validation.independent_verdict is IndependentVerdict.FAIL:
-            raise _conflict(
+            raise api_conflict(
                 "candidate-document-not-reviewable",
                 "candidate",
                 failures=[f"candidate-failed:{candidate.candidate_id}"],
@@ -362,32 +297,33 @@ def _candidate_document_allowed(
                 validation.independent_verdict is not IndependentVerdict.PASS
                 or candidate.candidate_text is None
             ):
-                raise _conflict(
+                raise api_conflict(
                     "candidate-document-not-reviewable",
                     "candidate",
                     failures=["candidate-text-not-validated"],
                 )
         elif candidate.candidate_text is not None:
-            raise _conflict(
+            raise api_conflict(
                 "candidate-document-not-reviewable",
                 "candidate",
                 failures=["blocked-candidate-has-text"],
             )
 
 
-async def _trusted_response(
+def _trusted_response(
     event_id: UUID,
     revision_id: UUID,
     assignment_id: UUID,
     request: Request,
+    body: bytes,
     session: Session,
 ) -> tuple[L3CandidateDocument, L3ValidationReport]:
-    _reject_undeclared(request, await request.body())
-    _require_event(session, event_id)
-    revision, baseline = _load_revisions(session, event_id, revision_id)
-    _verify_revision(revision, event_id, "revision")
+    reject_undeclared_request(request, body)
+    require_event_or_404(session, event_id)
+    revision, baseline = load_revisions_or_error(session, event_id, revision_id)
+    verify_revision_binding(revision, event_id, stage="revision", hash_fn=plan_hash)
     if baseline is not None:
-        _verify_revision(baseline, event_id, "baseline")
+        verify_revision_binding(baseline, event_id, stage="baseline", hash_fn=plan_hash)
     intent = _rebuild_intent(revision, baseline)
     device = _eligible_device(intent, assignment_id)
     selection = select_l3_registry(device.identity)
@@ -396,7 +332,7 @@ async def _trusted_response(
         revision, intent, baseline, assignment_id, registry,
     )
     if document.summary.total == 0:
-        raise _conflict(
+        raise api_conflict(
             "candidate-document-not-reviewable",
             "candidate",
             failures=["empty-candidate-document"],
@@ -414,16 +350,17 @@ async def _trusted_response(
     "/plan-revisions/{revision_id}/assignments/{assignment_id}/l3-cli-candidates",
     response_model=L3CandidateDocument,
 )
-async def read_l3_cli_candidates(
+def read_l3_cli_candidates(
     event_id: UUID,
     revision_id: UUID,
     assignment_id: UUID,
     request: Request,
     session: DatabaseSession,
+    body: RawRequestBody,
 ) -> L3CandidateDocument:
     """Return the complete reviewed candidate document, or fail closed."""
-    document, report = await _trusted_response(
-        event_id, revision_id, assignment_id, request, session,
+    document, report = _trusted_response(
+        event_id, revision_id, assignment_id, request, body, session,
     )
     _candidate_document_allowed(document, report)
     return document
@@ -433,17 +370,18 @@ async def read_l3_cli_candidates(
     "/plan-revisions/{revision_id}/assignments/{assignment_id}/l3-cli-validation",
     response_model=L3ValidationReport,
 )
-async def read_l3_cli_validation(
+def read_l3_cli_validation(
     event_id: UUID,
     revision_id: UUID,
     assignment_id: UUID,
     request: Request,
     response: Response,
     session: DatabaseSession,
+    body: RawRequestBody,
 ) -> L3ValidationReport:
     """Return the complete independent validation report."""
-    _document, report = await _trusted_response(
-        event_id, revision_id, assignment_id, request, session,
+    _document, report = _trusted_response(
+        event_id, revision_id, assignment_id, request, body, session,
     )
     response.headers[VALIDATION_SCOPE_HEADER] = _FULL_SCOPE
     return report

@@ -19,6 +19,9 @@ def create_database_engine(path: Path) -> Engine:
     @event.listens_for(engine, "connect")
     def configure_sqlite(connection: sqlite3.Connection, _: object) -> None:
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
 
     return engine
 

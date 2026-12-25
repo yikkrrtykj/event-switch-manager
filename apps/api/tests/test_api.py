@@ -197,3 +197,41 @@ def test_built_assets_and_unknown_api_path(tmp_path: Path) -> None:
         assert "<title>Event Switch Manager</title>" in client.get("/").text
         assert "local script" in client.get("/assets/index.js").text
         assert client.get(f"{API}/unimplemented").status_code == 404
+
+
+def test_openapi_schema_is_cached_and_sqlite_uses_wal(tmp_path: Path) -> None:
+    database = tmp_path / "wal.sqlite3"
+    engine = create_database_engine(database)
+    try:
+        upgrade_database(engine)
+        with engine.connect() as connection:
+            journal_mode = connection.scalar(text("PRAGMA journal_mode"))
+            busy_timeout = connection.scalar(text("PRAGMA busy_timeout"))
+            assert str(journal_mode).lower() == "wal"
+            assert busy_timeout == 5000
+    finally:
+        engine.dispose()
+
+    app = create_app(Settings(database_path=database))
+    first = app.openapi()
+    second = app.openapi()
+    assert first is second
+
+
+def test_create_app_run_migrations_false_skips_lifespan_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import event_switch_manager.app as app_module
+
+    calls = 0
+
+    def fail_if_called(_engine: object) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("upgrade_database should not run when run_migrations=False")
+
+    monkeypatch.setattr(app_module, "upgrade_database", fail_if_called)
+    app = create_app(Settings(database_path=tmp_path / "skip.sqlite3"), run_migrations=False)
+    with TestClient(app, base_url=ORIGIN) as client:
+        assert client.get("/").status_code in (200, 404)
+    assert calls == 0

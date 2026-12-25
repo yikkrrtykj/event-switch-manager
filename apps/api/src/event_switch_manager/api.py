@@ -1,4 +1,6 @@
+import json
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -23,6 +25,36 @@ from .schemas import DeviceInput, DeviceView, EventInput, EventView, HealthView
 router = APIRouter(prefix="/api/v1")
 
 SCHEMA_MEDIA_TYPE = "application/schema+json"
+_JSON_MEDIA_TYPE = "application/json"
+
+
+def _encode_schema(payload: Any) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+@lru_cache(maxsize=1)
+def _config_preview_schema_bytes() -> bytes:
+    return _encode_schema(config_preview_json_schema())
+
+
+@lru_cache(maxsize=1)
+def _aggregate_preview_schema_bytes() -> bytes:
+    return _encode_schema(aggregate_preview_json_schema())
+
+
+@lru_cache(maxsize=1)
+def _device_preview_schema_bytes() -> bytes:
+    return _encode_schema(device_preview_json_schema())
+
+
+@lru_cache(maxsize=1)
+def _candidate_document_schema_bytes() -> bytes:
+    return _encode_schema(candidate_document_json_schema())
+
+
+@lru_cache(maxsize=1)
+def _candidate_catalog_schema_bytes() -> bytes:
+    return _encode_schema(candidate_catalog_json_schema())
 
 
 def _schema_route_responses(description: str) -> dict[int | str, dict[str, Any]]:
@@ -60,13 +92,16 @@ def health(session: DatabaseSession) -> HealthView:
     "/contracts/layer2-config-preview/schema",
     response_class=JSONResponse,
 )
-def read_layer2_config_preview_schema() -> JSONResponse:
+def read_layer2_config_preview_schema() -> Response:
     """Schema Catalog for the read-only CIS-02B1 preview contract.
 
     The catalog is a directory of contract metadata and document schemas. It is
     not itself a JSON Schema validator; use the aggregate or device schema route.
     """
-    return JSONResponse(content=config_preview_json_schema())
+    return Response(
+        content=_config_preview_schema_bytes(),
+        media_type=_JSON_MEDIA_TYPE,
+    )
 
 
 @router.get(
@@ -76,10 +111,10 @@ def read_layer2_config_preview_schema() -> JSONResponse:
         "Draft 2020-12 JSON Schema for an aggregate CIS-02B1 preview document"
     ),
 )
-def read_layer2_config_preview_aggregate_schema() -> JSONResponse:
+def read_layer2_config_preview_aggregate_schema() -> Response:
     """Directly validatable aggregate preview document JSON Schema."""
-    return JSONResponse(
-        content=aggregate_preview_json_schema(),
+    return Response(
+        content=_aggregate_preview_schema_bytes(),
         media_type=SCHEMA_MEDIA_TYPE,
     )
 
@@ -91,10 +126,10 @@ def read_layer2_config_preview_aggregate_schema() -> JSONResponse:
         "Draft 2020-12 JSON Schema for a single-device CIS-02B1 preview document"
     ),
 )
-def read_layer2_config_preview_device_schema() -> JSONResponse:
+def read_layer2_config_preview_device_schema() -> Response:
     """Directly validatable single-device preview document JSON Schema."""
-    return JSONResponse(
-        content=device_preview_json_schema(),
+    return Response(
+        content=_device_preview_schema_bytes(),
         media_type=SCHEMA_MEDIA_TYPE,
     )
 
@@ -106,18 +141,21 @@ def read_layer2_config_preview_device_schema() -> JSONResponse:
         "Draft 2020-12 JSON Schema for a CIS-02B2 L2 CLI candidate document"
     ),
 )
-def read_l2_cli_candidate_schema() -> JSONResponse:
+def read_l2_cli_candidate_schema() -> Response:
     """Directly validatable CIS-02B2 candidate-document JSON Schema."""
-    return JSONResponse(
-        content=candidate_document_json_schema(),
+    return Response(
+        content=_candidate_document_schema_bytes(),
         media_type=SCHEMA_MEDIA_TYPE,
     )
 
 
 @router.get("/contracts/l2-cli-candidates/schema/catalog")
-def read_l2_cli_candidate_schema_catalog() -> JSONResponse:
+def read_l2_cli_candidate_schema_catalog() -> Response:
     """Schema Catalog for CIS-02B2. Directory only; not a document validator."""
-    return JSONResponse(content=candidate_catalog_json_schema())
+    return Response(
+        content=_candidate_catalog_schema_bytes(),
+        media_type=_JSON_MEDIA_TYPE,
+    )
 
 
 @router.get("/events", response_model=list[EventView])

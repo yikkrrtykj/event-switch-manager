@@ -46,13 +46,13 @@ export function App() {
   const section = route === 'devices' ? 'topology' : route === 'ports' ? 'ports' : route.slice(8)
 
   useEffect(() => {
-    let active = true
-    void getEvents().then((items) => {
-      if (!active) return
+    const controller = new AbortController()
+    void getEvents(controller.signal).then((items) => {
+      if (controller.signal.aborted) return
       setEvents(items)
       setSelectedId((id) => items.some((event) => event.id === id) ? id : items[0]?.id ?? '')
-    }, () => { if (active) setError('loadEventsError') })
-    return () => { active = false }
+    }, () => { if (!controller.signal.aborted) setError('loadEventsError') })
+    return () => controller.abort()
   }, [attempt])
   useEffect(() => {
     function back() {
@@ -123,20 +123,20 @@ export function App() {
     </header>
     {inWorkspace ? selected
       ? <Workspace key={selected.id} event={selected} section={section} onDirty={mark.current} navigate={navigate} />
-      : <main id="main" className="shell screen"><h1>{route === 'ports' ? t('ports') : route === 'devices' ? t('devices') : t('planner')}</h1>
+      : <main id="main" tabIndex={-1} className="shell screen"><h1>{route === 'ports' ? t('ports') : route === 'devices' ? t('devices') : t('planner')}</h1>
         <div className="panel">{error
           ? <><p role="alert">{t(error)}</p><Button onClick={retryEvents}>{t('retryEvents')}</Button></>
           : events ? <><p className="empty">{t('selectEventPrompt')}</p><Button primary onClick={() => navigate('events')}>{t('goToEvents')}</Button></>
             : <Loading>{t('loadingEvents')}</Loading>}</div></main>
       : route === 'l3-review' ? selected
         ? <L3ReviewWorkspace key={selected.id} event={selected} navigate={navigate} />
-        : <main id="main" className="shell screen"><h1>{t('l3Review')}</h1><div className="panel">
+        : <main id="main" tabIndex={-1} className="shell screen"><h1>{t('l3Review')}</h1><div className="panel">
           {error ? <><p role="alert">{t(error)}</p><Button onClick={retryEvents}>{t('retryEvents')}</Button></>
             : events ? <><p className="empty">{t('selectEventPrompt')}</p><Button primary onClick={() => navigate('events')}>{t('goToEvents')}</Button></>
               : <Loading>{t('loadingEvents')}</Loading>}</div></main>
         : route === 'cisco-preview' ? selected
           ? <CiscoPreviewWorkspace key={selected.id} event={selected} navigate={navigate} />
-          : <main id="main" className="shell screen"><h1>{t('ciscoPreview')}</h1><div className="panel">
+          : <main id="main" tabIndex={-1} className="shell screen"><h1>{t('ciscoPreview')}</h1><div className="panel">
             {error ? <><p role="alert">{t(error)}</p><Button onClick={retryEvents}>{t('retryEvents')}</Button></>
               : events ? <><p className="empty">{t('selectEventPrompt')}</p><Button primary onClick={() => navigate('events')}>{t('goToEvents')}</Button></>
                 : <Loading>{t('loadingEvents')}</Loading>}</div></main>

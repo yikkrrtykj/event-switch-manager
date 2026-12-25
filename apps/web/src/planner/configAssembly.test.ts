@@ -1,9 +1,11 @@
-﻿import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
+import { ApiError } from '../api'
 import type { PreviewBinding } from './ciscoPreview'
 import type { ConfigurationAssembly } from './configAssembly'
 import {
   assemblyContentFingerprint,
   CONFIG_ASSEMBLY_CHECKS, CONFIG_ASSEMBLY_CONTRACT, CONFIG_ASSEMBLY_SECTIONS,
+  parseAssemblyError,
   validateAssembly,
 } from './configAssembly'
 import type { Revision } from './model'
@@ -243,5 +245,74 @@ describe('configuration assembly contract', () => {
     const value = fixture()
     ;(value as unknown as Record<string, unknown>).commands = ['configure terminal']
     expect(validateAssembly(value, binding)).toContain('assembly-execution-shape')
+  })
+
+  it('marks port L2 sections NOT_APPLICABLE on a zero-port Cisco plan while keeping device L2 sections required', () => {
+    const zeroPortBinding: PreviewBinding = {
+      ...binding,
+      revision: {
+        ...binding.revision,
+        plan: {
+          schema_version: 1,
+          event_id: binding.eventId,
+          management_vlan: 10,
+          physical_interfaces: [],
+          logical_interfaces: [],
+          port_channels: [],
+        },
+      } as Revision,
+    }
+    const value = fixture()
+    for (const section of value.sections) {
+      if (section.section_id === 'physical-interfaces' || section.section_id === 'access-trunk-vlans') {
+        section.required = false
+        section.applicability = 'NOT_APPLICABLE'
+        section.status = 'NOT_APPLICABLE'
+      }
+    }
+    value.completeness = {
+      ...value.completeness,
+      required_sections: 3,
+      blocked_sections: 3,
+      not_applicable_sections: 8,
+      missing_sections: ['vlan-definitions', 'stp-vtp', 'management-auth-ssh'],
+      missing_features: ['vlan-definitions', 'stp-vtp', 'management-auth-ssh', 'snmp-syslog-ntp'],
+      blockers: ['vlan-definitions:BLOCKED', 'stp-vtp:BLOCKED', 'management-auth-ssh:BLOCKED'],
+    }
+    value.assembly_fingerprint = assemblyContentFingerprint(value)
+    expect(validateAssembly(value, zeroPortBinding)).toEqual([])
+
+    const withCandidate = structuredClone(value)
+    const physical = withCandidate.sections.find((section) => section.section_id === 'physical-interfaces')!
+    physical.candidates = [{
+      candidate_id: 'cand-0000000000000002',
+      source_layer: 'l2',
+      category: 'physical-interface',
+      target_kind: 'interface',
+      target_name: 'Gi1/0/1',
+      status: 'blocked',
+      verdict: 'blocked',
+      candidate_text: null,
+      risk_class: 'R1',
+      requires_field_verification: true,
+      blocking_reasons: ['blocked'],
+      candidate_fingerprint: hash('6'),
+    }]
+    physical.candidate_count = 1
+    physical.blocked_count = 1
+    withCandidate.assembly_fingerprint = assemblyContentFingerprint(withCandidate)
+    expect(validateAssembly(withCandidate, zeroPortBinding)).toContain('assembly-section-status')
+  })
+
+  it('parses structured API errors via parsePreviewError', () => {
+    expect(parseAssemblyError(new ApiError(409, {
+      reason_code: 'assembly-source-mismatch', stage: 'assembly', failures: ['l2-render'],
+    }))).toEqual({
+      status: 409,
+      reasonCode: 'assembly-source-mismatch',
+      stage: 'assembly',
+      failures: ['l2-render'],
+      detail: '',
+    })
   })
 })

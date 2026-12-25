@@ -5,7 +5,7 @@ export const REVIEW_BUNDLE_PATH = '/cisco-review-bundle'
 
 export interface ReviewBundleAssignment {
   isCore: boolean
-  family: string
+  family: string | null
 }
 
 export interface ReviewBundleUiState {

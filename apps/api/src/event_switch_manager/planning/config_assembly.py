@@ -35,6 +35,9 @@ from .layer2_cli_candidates import (
     L2CliCandidateDocument,
 )
 from .layer2_cli_validation import (
+    CandidateValidation as L2CandidateValidation,
+)
+from .layer2_cli_validation import (
     ValidationReport as L2ValidationReport,
 )
 from .layer2_cli_validation import (
@@ -57,6 +60,9 @@ from .layer3_cli_candidates import (
 )
 from .layer3_cli_candidates import (
     L3CandidateDocument,
+)
+from .layer3_cli_validation import (
+    CandidateValidation as L3CandidateValidation,
 )
 from .layer3_cli_validation import (
     IndependentVerdict as L3Verdict,
@@ -387,14 +393,20 @@ def _section_fingerprints(
 
 
 def _l2_verdict(
-    candidate: L2Candidate, report: L2ValidationReport,
+    candidate: L2Candidate,
+    report: L2ValidationReport,
+    report_by_id: Mapping[str, L2CandidateValidation] | None = None,
 ) -> Literal["pass", "fail", "blocked", "not-run"]:
     if candidate.status is not L2CandidateStatus.CANDIDATE:
         return "blocked"
-    row = next(
-        (item for item in report.candidates
-         if item.candidate_id == candidate.candidate_id),
-        None,
+    row = (
+        report_by_id.get(candidate.candidate_id)
+        if report_by_id is not None
+        else next(
+            (item for item in report.candidates
+             if item.candidate_id == candidate.candidate_id),
+            None,
+        )
     )
     if row is None or row.independent_verdict is L2Verdict.NOT_RUN:
         return "not-run"
@@ -402,14 +414,20 @@ def _l2_verdict(
 
 
 def _l3_verdict(
-    candidate: L3Candidate, report: L3ValidationReport,
+    candidate: L3Candidate,
+    report: L3ValidationReport,
+    report_by_id: Mapping[str, L3CandidateValidation] | None = None,
 ) -> Literal["pass", "fail", "blocked", "not-run"]:
     if candidate.status is not L3CandidateStatus.CANDIDATE:
         return "blocked"
-    row = next(
-        (item for item in report.candidates
-         if item.candidate_id == candidate.candidate_id),
-        None,
+    row = (
+        report_by_id.get(candidate.candidate_id)
+        if report_by_id is not None
+        else next(
+            (item for item in report.candidates
+             if item.candidate_id == candidate.candidate_id),
+            None,
+        )
     )
     if row is None:
         return "not-run"
@@ -423,13 +441,19 @@ def _l3_verdict(
 
 
 def _l2_blocking_reasons(
-    candidate: L2Candidate, report: L2ValidationReport,
+    candidate: L2Candidate,
+    report: L2ValidationReport,
+    report_by_id: Mapping[str, L2CandidateValidation] | None = None,
 ) -> tuple[str, ...]:
     values = list(candidate.blocking_reasons)
-    row = next(
-        (item for item in report.candidates
-         if item.candidate_id == candidate.candidate_id),
-        None,
+    row = (
+        report_by_id.get(candidate.candidate_id)
+        if report_by_id is not None
+        else next(
+            (item for item in report.candidates
+             if item.candidate_id == candidate.candidate_id),
+            None,
+        )
     )
     if row is not None:
         values.extend(failure.code for failure in row.parse.failures)
@@ -442,13 +466,19 @@ def _l2_blocking_reasons(
 
 
 def _l3_blocking_reasons(
-    candidate: L3Candidate, report: L3ValidationReport,
+    candidate: L3Candidate,
+    report: L3ValidationReport,
+    report_by_id: Mapping[str, L3CandidateValidation] | None = None,
 ) -> tuple[str, ...]:
     values = list(candidate.blocking_reasons)
-    row = next(
-        (item for item in report.candidates
-         if item.candidate_id == candidate.candidate_id),
-        None,
+    row = (
+        report_by_id.get(candidate.candidate_id)
+        if report_by_id is not None
+        else next(
+            (item for item in report.candidates
+             if item.candidate_id == candidate.candidate_id),
+            None,
+        )
     )
     if row is not None:
         values.extend(row.evidence.reason_codes)
@@ -464,8 +494,9 @@ def _project_l2(
     report: L2ValidationReport,
     *,
     trusted: bool,
+    report_by_id: Mapping[str, L2CandidateValidation] | None = None,
 ) -> AssemblyCandidate:
-    verdict = _l2_verdict(candidate, report)
+    verdict = _l2_verdict(candidate, report, report_by_id)
     if not trusted:
         verdict = "blocked"
     return AssemblyCandidate(
@@ -485,7 +516,7 @@ def _project_l2(
         requires_field_verification=candidate.requires_field_verification,
         blocking_reasons=(
             () if verdict == "pass" else (
-                *(_l2_blocking_reasons(candidate, report)
+                *(_l2_blocking_reasons(candidate, report, report_by_id)
                   if trusted else ("l2-device-evidence-gate-not-pass",)),
             )
         ),
@@ -494,9 +525,11 @@ def _project_l2(
 
 
 def _project_l3(
-    candidate: L3Candidate, report: L3ValidationReport,
+    candidate: L3Candidate,
+    report: L3ValidationReport,
+    report_by_id: Mapping[str, L3CandidateValidation] | None = None,
 ) -> AssemblyCandidate:
-    verdict = _l3_verdict(candidate, report)
+    verdict = _l3_verdict(candidate, report, report_by_id)
     return AssemblyCandidate(
         candidate_id=candidate.candidate_id,
         source_layer="l3",
@@ -513,7 +546,8 @@ def _project_l3(
         risk_class=candidate.risk_class.value,
         requires_field_verification=candidate.requires_field_verification,
         blocking_reasons=(
-            () if verdict == "pass" else _l3_blocking_reasons(candidate, report)
+            () if verdict == "pass"
+            else _l3_blocking_reasons(candidate, report, report_by_id)
         ),
         candidate_fingerprint=candidate.candidate_fingerprint,
     )
@@ -540,6 +574,8 @@ def _applicability(
             return False, AssemblyApplicability.NOT_APPLICABLE
         if section_id == "dhcp" and not l3_device.dhcp_relays:
             return False, AssemblyApplicability.NOT_APPLICABLE
+        return True, AssemblyApplicability.APPLICABLE
+    if section_id in {"vlan-definitions", "stp-vtp"}:
         return True, AssemblyApplicability.APPLICABLE
     ports = l2_device.desired.physical_ports
     channels = l2_device.desired.port_channels
@@ -644,16 +680,14 @@ def _section_status(
 
 def _evidence_references(
     candidates: tuple[AssemblyCandidate, ...],
-    l2_document: L2CliCandidateDocument,
-    l3_document: L3CandidateDocument,
+    l2_by_id: Mapping[str, L2Candidate],
+    l3_by_id: Mapping[str, L3Candidate],
     l2_registry_id: str,
     l2_registry_fingerprint: str,
     l3_registry_id: str,
     l3_registry_fingerprint: str,
 ) -> tuple[SectionEvidenceReference, ...]:
     references: list[SectionEvidenceReference] = []
-    l2_by_id = {item.candidate_id: item for item in l2_document.candidates}
-    l3_by_id = {item.candidate_id: item for item in l3_document.candidates}
     for candidate in candidates:
         if candidate.source_layer == "l2":
             l2_source = l2_by_id.get(candidate.candidate_id)
@@ -732,12 +766,19 @@ def _build_sections(
         l2_preview.device.deployability.evidence_gate == "pass"
         and l2_report.summary.overall_status is L2Verdict.PASS
     )
+    l2_report_by_id = {item.candidate_id: item for item in l2_report.candidates}
+    l3_report_by_id = {item.candidate_id: item for item in l3_report.candidates}
+    l2_doc_by_id = {item.candidate_id: item for item in l2_document.candidates}
+    l3_doc_by_id = {item.candidate_id: item for item in l3_document.candidates}
     l2_rows = tuple(
-        _project_l2(candidate, l2_report, trusted=l2_trusted)
+        _project_l2(
+            candidate, l2_report, trusted=l2_trusted,
+            report_by_id=l2_report_by_id,
+        )
         for candidate in l2_document.candidates
     )
     l3_rows = tuple(
-        _project_l3(candidate, l3_report)
+        _project_l3(candidate, l3_report, report_by_id=l3_report_by_id)
         for candidate in l3_document.candidates
     )
     l2_registry_id = l2_document.source.command_evidence_registry_id
@@ -771,12 +812,9 @@ def _build_sections(
             expected_targets = _l3_expected_targets(
                 section_id, l3_device, assignment_id,
             )
-            source_by_id = {
-                item.candidate_id: item for item in l3_document.candidates
-            }
             covered_targets = {
-                str(source_by_id[row.candidate_id].target.stable_id)
-                for row in selected if row.candidate_id in source_by_id
+                str(l3_doc_by_id[row.candidate_id].target.stable_id)
+                for row in selected if row.candidate_id in l3_doc_by_id
             }
             missing = len(set(expected_targets) - covered_targets)
         else:
@@ -821,7 +859,7 @@ def _build_sections(
             missing_count=missing,
             reason_codes=_dedupe(reason_codes),
             evidence_references=_evidence_references(
-                selected, l2_document, l3_document,
+                selected, l2_doc_by_id, l3_doc_by_id,
                 l2_registry_id, l2_registry_fingerprint,
                 l3_registry_id, l3_registry_fingerprint,
             ),
@@ -1439,6 +1477,9 @@ def build_config_assembly(
     l3_document: L3CandidateDocument,
     l3_report: L3ValidationReport,
     assignment_id: UUID,
+    *,
+    management: ManagementIntent | None = None,
+    management_registry: ManagementEvidenceRegistry | None = None,
 ) -> ConfigurationAssembly:
     """Assemble one read-only device review from trusted frozen objects."""
     plan = revision.plan
@@ -1479,14 +1520,20 @@ def build_config_assembly(
         assignment.role is DeviceRole.CORE
         and (assignment.family is not None)
     )
-    management_registry = production_management_registry()
-    try:
-        management = build_management_intent(
-            revision, l2_intent, assignment_id,
-            evidence_registry=management_registry,
-        )
-    except ManagementInputError as exc:
-        raise AssemblyInputError(exc.reason_code) from None
+    resolved_registry = (
+        management_registry if management_registry is not None
+        else production_management_registry()
+    )
+    if management is not None:
+        resolved_management = management
+    else:
+        try:
+            resolved_management = build_management_intent(
+                revision, l2_intent, assignment_id,
+                evidence_registry=resolved_registry,
+            )
+        except ManagementInputError as exc:
+            raise AssemblyInputError(exc.reason_code) from None
     sections = _build_sections(
         l2_intent=l2_intent,
         l2_preview=l2_preview,
@@ -1496,8 +1543,8 @@ def build_config_assembly(
         l3_device=l3_device,
         l3_document=l3_document,
         l3_report=l3_report,
-        management=management,
-        management_registry=management_registry,
+        management=resolved_management,
+        management_registry=resolved_registry,
         assignment_id=assignment_id,
         l3_applicable=l3_applicable,
     )

@@ -303,16 +303,14 @@ def _verify_l2_current_content(
         raise ReviewBundleError("review-bundle-l2-candidate-id-duplicate")
     if set(docs) != set(reports):
         raise ReviewBundleError("review-bundle-l2-candidate-set-mismatch")
+    report_by_id = {item.candidate_id: item for item in report.candidates}
     for candidate in document.candidates:
         actual = recompute_l2_candidate_fingerprint(candidate)
         if candidate.candidate_fingerprint != actual:
             raise ReviewBundleError(
                 "review-bundle-l2-candidate-fingerprint-mismatch",
             )
-        validation = next(
-            item for item in report.candidates
-            if item.candidate_id == candidate.candidate_id
-        )
+        validation = report_by_id[candidate.candidate_id]
         if (
             validation.candidate_fingerprint != actual
             or validation.candidate_fingerprint_recomputed != actual

@@ -154,6 +154,8 @@ def _install_openapi_component_compatibility(app: FastAPI) -> None:
     original_openapi = app.openapi
 
     def openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
         generated = original_openapi()
         transformed = _isolate_openapi_component_names(generated)
         app.openapi_schema = transformed
@@ -162,12 +164,13 @@ def _install_openapi_component_compatibility(app: FastAPI) -> None:
     object.__setattr__(app, "openapi", openapi)
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, *, run_migrations: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_database_engine(settings.database_path)
         try:
-            upgrade_database(engine)
+            if run_migrations:
+                upgrade_database(engine)
             app.state.engine = engine
             yield
         finally:

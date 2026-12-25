@@ -33,4 +33,16 @@ describe('planning API client', () => {
     await expect(getDevices('missing')).rejects.toThrow('404')
     expect(fetch).toHaveBeenCalledWith('/api/v1/events/missing/devices', undefined)
   })
+
+  it('forwards AbortSignal to fetch only when provided', async () => {
+    const controller = new AbortController()
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'ok', database: 'ready', device_writes_enabled: false }))
+      .mockResolvedValueOnce(Response.json([]))
+    vi.stubGlobal('fetch', fetch)
+    await getHealth(controller.signal)
+    await getDevices('evt-1', controller.signal)
+    expect(fetch).toHaveBeenNthCalledWith(1, '/api/v1/health', { signal: controller.signal })
+    expect(fetch).toHaveBeenNthCalledWith(2, '/api/v1/events/evt-1/devices', { signal: controller.signal })
+  })
 })

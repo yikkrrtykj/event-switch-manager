@@ -25,12 +25,11 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
 
-from .api import DatabaseSession, find_event
-from .plan_api import reject_undeclared_input, revision_and_baseline
+from .api import DatabaseSession
+from .plan_api import revision_and_baseline
 from .planning.layer2_cli_candidates import (
     CandidateCategory,
     L2CliCandidateDocument,
@@ -51,7 +50,16 @@ from .planning.layer2_config_preview import (
     build_device_layer2_config_preview,
 )
 from .planning.layer2_intent import Layer2Intent, build_layer2_intent
-from .planning.plan import PlanRevision, canonical_plan, plan_hash
+from .planning.plan import PlanRevision, plan_hash
+from .read_only_api import (
+    RawRequestBody,
+    api_conflict,
+    api_not_found,
+    load_revisions_or_error,
+    reject_undeclared_request,
+    require_event_or_404,
+    verify_revision_binding,
+)
 
 router = APIRouter(prefix="/api/v1/events/{event_id}")
 
@@ -59,11 +67,7 @@ router = APIRouter(prefix="/api/v1/events/{event_id}")
 #: response evaluated; it is not a signature or a trust proof.
 VALIDATION_SCOPE_HEADER = "X-Validation-Scope"
 
-#: Frozen legacy 404 payloads raised by ``api.find_event`` and
-#: ``plan_api.require_revision``. The public validation API must not leak that
-#: legacy bare-string error shape, so it converts exactly these payloads.
-_EVENT_NOT_FOUND_DETAIL = "Event not found"
-_REVISION_NOT_FOUND_DETAIL = "Plan revision not found"
+_ALLOWED_QUERY = frozenset({"category"})
 
 #: Every field of ``ExpectedSource`` that must be bound before a report can be
 #: trusted. The dataclass itself allows ``None``; the public route does not.
@@ -78,62 +82,16 @@ _EXPECTED_SOURCE_FIELDS: tuple[str, ...] = (
 )
 
 
-def _error(
-    status_code: int, *, reason_code: str, stage: str, **extra: object,
-) -> HTTPException:
-    """Build the structured error envelope of this read-only contract."""
-    detail: dict[str, object] = {"reason_code": reason_code, "stage": stage}
-    detail.update(extra)
-    return HTTPException(status_code=status_code, detail=detail)
-
-
-def _not_found(reason_code: str, stage: str) -> HTTPException:
-    return _error(404, reason_code=reason_code, stage=stage)
-
-
-def _conflict(reason_code: str, stage: str, **extra: object) -> HTTPException:
-    return _error(409, reason_code=reason_code, stage=stage, **extra)
-
-
-def _require_event(session: Session, event_id: UUID) -> None:
-    try:
-        find_event(session, event_id)
-    except HTTPException as exc:
-        if exc.status_code == 404 and exc.detail == _EVENT_NOT_FOUND_DETAIL:
-            raise _not_found("event-not-found", "event") from None
-        raise
-
-
-def _load_revisions(
-    session: Session, event_id: UUID, revision_id: UUID,
-) -> tuple[PlanRevision, PlanRevision | None]:
-    try:
-        revision, baseline = revision_and_baseline(event_id, revision_id, session)
-    except HTTPException as exc:
-        if exc.status_code == 404 and exc.detail == _REVISION_NOT_FOUND_DETAIL:
-            raise _not_found("saved-revision-not-found", "revision") from None
-        raise
-    except ValidationError:
-        raise _conflict("revision-document-invalid", "revision") from None
-    return revision, baseline
-
-
 def _verify_saved_revision(
     revision: PlanRevision,
     event_id: UUID,
     revision_scope: Literal["requested", "baseline"],
 ) -> None:
     """Re-verify the stored canonical hash and the Event binding."""
-    if plan_hash(canonical_plan(revision.plan)) != revision.content_hash:
-        raise _conflict(
-            "revision-canonical-hash-mismatch",
-            "revision",
-            revision_scope=revision_scope,
-        )
-    if revision.plan.event_id != event_id:
-        raise _conflict(
-            "revision-event-mismatch", "revision", revision_scope=revision_scope,
-        )
+    verify_revision_binding(
+        revision, event_id, stage="revision", hash_fn=plan_hash,
+        revision_scope=revision_scope,
+    )
 
 
 def _rebuild_intent(
@@ -142,7 +100,7 @@ def _rebuild_intent(
     try:
         return build_layer2_intent(revision, baseline)
     except ValidationError:
-        raise _conflict("intent-rebuild-failed", "intent") from None
+        raise api_conflict("intent-rebuild-failed", "intent") from None
 
 
 def _rebuild_device_preview(
@@ -151,9 +109,9 @@ def _rebuild_device_preview(
     try:
         return build_device_layer2_config_preview(revision, intent, assignment_id)
     except PreviewInputError as exc:
-        raise _conflict(exc.reason_code, "intent") from None
+        raise api_conflict(exc.reason_code, "intent") from None
     except PreviewTargetNotFound:
-        raise _not_found("assignment-not-found", "preview") from None
+        raise api_not_found("assignment-not-found", "preview") from None
 
 
 def _rebuild_candidate_document(
@@ -167,9 +125,9 @@ def _rebuild_candidate_document(
             revision, intent, preview, categories=categories,
         )
     except RenderBindingError as exc:
-        raise _conflict(exc.reason_code, "renderer") from None
+        raise api_conflict(exc.reason_code, "renderer") from None
     except RenderTargetNotFound:
-        raise _not_found("assignment-not-found", "preview") from None
+        raise api_not_found("assignment-not-found", "preview") from None
 
 
 def _trusted_expected_source(
@@ -194,7 +152,7 @@ def _trusted_expected_source(
 def _require_complete_expected_source(expected: ExpectedSource) -> None:
     """Refuse to validate with any unbound ExpectedSource field."""
     if any(getattr(expected, name) is None for name in _EXPECTED_SOURCE_FIELDS):
-        raise _conflict(
+        raise api_conflict(
             "validation-integrity-failure",
             "validation",
             failures=["expected-source-incomplete"],
@@ -207,7 +165,7 @@ def _require_report_integrity(report: ValidationReport) -> None:
         report.integrity.status is not Verdict.PASS
         or not report.integrity.expected_source_match
     ):
-        raise _conflict(
+        raise api_conflict(
             "validation-integrity-failure",
             "validation",
             failures=list(report.integrity.failures),
@@ -217,19 +175,22 @@ def _require_report_integrity(report: ValidationReport) -> None:
 @router.get(
     "/plan-revisions/{revision_id}/assignments/{assignment_id}/l2-cli-validation",
 )
-async def read_l2_cli_validation(
+def read_l2_cli_validation(
     event_id: UUID,
     revision_id: UUID,
     assignment_id: UUID,
     request: Request,
     response: Response,
     session: DatabaseSession,
+    body: RawRequestBody,
     category: Annotated[tuple[CandidateCategory, ...] | None, Query()] = None,
 ) -> ValidationReport:
     """Independently validate one saved Assignment of one saved revision."""
-    reject_undeclared_input(request, await request.body())
-    _require_event(session, event_id)
-    revision, baseline = _load_revisions(session, event_id, revision_id)
+    reject_undeclared_request(request, body, allowed_query=_ALLOWED_QUERY)
+    require_event_or_404(session, event_id)
+    revision, baseline = load_revisions_or_error(
+        session, event_id, revision_id, loader=revision_and_baseline,
+    )
     _verify_saved_revision(revision, event_id, "requested")
     if baseline is not None:
         _verify_saved_revision(baseline, event_id, "baseline")

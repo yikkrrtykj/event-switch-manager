@@ -103,7 +103,7 @@ def main() -> int:
         )
         return 1
     try:
-        app = create_app(settings)
+        app = create_app(settings, run_migrations=False)
     except Exception as exc:
         print(f"Event Switch Manager cannot start: {exc}", file=sys.stderr)
         return 1

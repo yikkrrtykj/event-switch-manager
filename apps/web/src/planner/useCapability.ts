@@ -34,7 +34,11 @@ export function useDraftCapability(
       return next
     })
     const timer = window.setTimeout(() => {
+      const seenKeys = new Set<string>()
       for (const target of targets) {
+        if (seenKeys.has(target.key)) continue
+        seenKeys.add(target.key)
+        controllers.current.get(target.key)?.abort()
         const controller = new AbortController()
         controllers.current.set(target.key, controller)
         void previewCapability({
