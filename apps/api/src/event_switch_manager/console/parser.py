@@ -33,7 +33,9 @@ _AUTH_PROMPT = re.compile(
     r"(?im)^(?P<label>username|password|enable password|enter password)\s*:\s*$",
 )
 _COMMAND_ERROR = re.compile(
-    r"(?im)^% ?(?:invalid input|incomplete command|ambiguous command|unknown command|error)",
+    r"(?im)^% ?(?:invalid input|incomplete command|ambiguous command|"
+    r"unknown command|unrecognized command|command authorization failed|"
+    r"access denied|error)",
 )
 
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -119,25 +121,41 @@ class _TerminalSanitizer:
                         self._escape_mode = "csi"
                     elif character == "]":
                         self._escape_mode = "osc"
+                    elif character in "()*+":
+                        self._escape_mode = "charset"
                     else:
                         self._escape_mode = None
                     continue
-                if self._escape_mode == "csi":
-                    if 0x40 <= ord(character) <= 0x7E:
-                        self._escape_mode = None
+                if self._escape_mode == "charset":
+                    self._escape_mode = None
                     continue
-                if self._escape_mode == "osc":
-                    if self._osc_escape:
-                        self._osc_escape = False
-                        if character == "\\":
+                if self._escape_mode == "csi":
+                    if character in ("\r", "\n"):
+                        self._escape_mode = None
+                    else:
+                        if 0x40 <= ord(character) <= 0x7E:
                             self._escape_mode = None
+                        continue
+                elif self._escape_mode == "osc":
+                    if self._osc_escape:
+                        if character == "\\":
+                            self._osc_escape = False
+                            self._escape_mode = None
+                        elif character == "\x1b":
+                            self._osc_escape = True
+                        elif character == "\x07":
+                            self._osc_escape = False
+                            self._escape_mode = None
+                        else:
+                            self._osc_escape = False
                         continue
                     if character == "\x07":
                         self._escape_mode = None
                     elif character == "\x1b":
                         self._osc_escape = True
                     continue
-                continue
+                else:
+                    continue
             if character == "\x1b":
                 self._escape_mode = "start"
                 continue
@@ -163,7 +181,7 @@ def sanitize_console_text(text: str) -> str:
     output: list[str] = []
     for character in raw:
         if character == "\b":
-            if output:
+            if output and output[-1] != "\n":
                 output.pop()
         else:
             output.append(character)
@@ -196,6 +214,19 @@ def _auth_kind(label: str) -> AuthPromptKind:
     return AuthPromptKind.PASSWORD
 
 
+def _unsafe_line_reason(line: str) -> str | None:
+    normalized = line.strip()
+    if not normalized:
+        return None
+    if _CONFIG_PROMPT.fullmatch(normalized):
+        return "configuration-mode"
+    if _ROMMON_PROMPT.fullmatch(normalized):
+        return "bootloader-rommon"
+    if _SWITCH_PROMPT.fullmatch(normalized):
+        return "switch-boot-prompt"
+    return None
+
+
 class ConsolePromptParser:
     def __init__(
         self,
@@ -205,7 +236,10 @@ class ConsolePromptParser:
     ) -> None:
         if max_response_bytes <= 0 or max_pagination_pages <= 0:
             raise ValueError("parser limits must be positive")
-        self._buffer = ""
+        self._chars: list[str] = []
+        self._buffered_bytes = 0
+        self._non_ws_count = 0
+        self._scanned_line_end = 0
         self._max_response_bytes = max_response_bytes
         self._max_pagination_pages = max_pagination_pages
         self._pages = 0
@@ -250,18 +284,24 @@ class ConsolePromptParser:
 
     @property
     def buffered_bytes(self) -> int:
-        return len(self._buffer.encode("utf-8", errors="replace"))
+        return self._buffered_bytes
 
     @property
     def has_unconsumed_non_whitespace(self) -> bool:
-        return bool(self._buffer.strip())
+        return self._non_ws_count > 0
 
     def mark_prompt_collision(self, reason: str = "caller-detected") -> None:
         self._prompt_collision = True
         self._prompt_collision_reason = reason
 
+    def _clear_buffer(self) -> None:
+        self._chars.clear()
+        self._buffered_bytes = 0
+        self._non_ws_count = 0
+        self._scanned_line_end = 0
+
     def reset(self) -> None:
-        self._buffer = ""
+        self._clear_buffer()
         self._pages = 0
         self._terminal.reset()
         self._prompt_collision = False
@@ -285,6 +325,7 @@ class ConsolePromptParser:
         and only within a small bound.  Different identities, mixed modes,
         config/ROMMON prompts, or excessive repeats remain collisions.
         """
+        _ = mode
         repeated = 0
         prompt_seen = False
         for line in prefix.splitlines():
@@ -312,53 +353,88 @@ class ConsolePromptParser:
             self._prompt_repeats += repeated
         return None
 
+    def _find_unsafe_event(self, tail: str) -> tuple[str, str] | None:
+        """Scan new lines for unsafe states before auth/pagination/prompt checks."""
+        dialog = _INITIAL_DIALOG.search(tail)
+        if dialog is not None:
+            return ("initial-configuration-dialog", dialog.group(0))
+        for line in tail.splitlines():
+            reason = _unsafe_line_reason(line)
+            if reason is not None:
+                return (reason, "")
+        return None
+
     def feed(self, data: str) -> tuple[ParserEvent, ...]:
         if not isinstance(data, str):
             raise TypeError("console parser input must be text")
         for character in self._terminal.feed(data):
             if character == "\b":
-                self._buffer = self._buffer[:-1]
+                if self._chars and self._chars[-1] != "\n":
+                    removed = self._chars.pop()
+                    self._buffered_bytes -= (
+                        1 if ord(removed) < 0x80 else len(removed.encode("utf-8"))
+                    )
+                    if not removed.isspace():
+                        self._non_ws_count -= 1
             else:
-                self._buffer += character
-        if self.buffered_bytes > self._max_response_bytes:
-            self.reset()
-            raise ConsoleOutputLimit("console response exceeded the byte limit")
-
-        events: list[ParserEvent] = []
-        while self._buffer:
-            stripped = self._buffer.rstrip()
-            pagination = _PAGINATION_END.search(stripped)
-            if pagination is not None:
-                if self._pages >= self._max_pagination_pages:
+                self._chars.append(character)
+                self._buffered_bytes += (
+                    1 if ord(character) < 0x80 else len(character.encode("utf-8"))
+                )
+                if not character.isspace():
+                    self._non_ws_count += 1
+                if self._buffered_bytes > self._max_response_bytes:
                     self.reset()
-                    raise ConsolePaginationLimit("console pagination limit exceeded")
-                self._pages += 1
-                output = stripped[:pagination.start()]
-                self._buffer = ""
+                    raise ConsoleOutputLimit("console response exceeded the byte limit")
+
+        if not self._chars:
+            return ()
+        events: list[ParserEvent] = []
+        tail = "".join(self._chars[self._scanned_line_end:])
+        if not tail:
+            return ()
+
+        # Unsafe modes and setup dialogs must always preempt pagination,
+        # startup readiness, authentication prompts, and EXEC prompts.
+        unsafe = self._find_unsafe_event(tail)
+        if unsafe is not None:
+            reason, _ = unsafe
+            if reason == "initial-configuration-dialog":
+                full_text = "".join(self._chars)
+                output = _INITIAL_DIALOG.split(full_text, 1)[0]
+                self._clear_buffer()
                 if output:
                     events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
-                events.append(ParserEvent(ParserEventKind.PAGINATION))
-                continue
+                events.append(ParserEvent(
+                    ParserEventKind.UNSAFE_STATE,
+                    reason=reason,
+                ))
+                return tuple(events)
+            self._clear_buffer()
+            events.append(ParserEvent(
+                ParserEventKind.UNSAFE_STATE,
+                reason=reason,
+            ))
+            return tuple(events)
 
-            last_line = stripped.rsplit("\n", 1)[-1]
-
-            startup_match = _STARTUP_RETURN.search(self._buffer)
-            if startup_match is not None:
-                line_start = self._buffer.rfind(
-                    "\n", 0, startup_match.start(),
-                ) + 1
-                output = self._buffer[:line_start]
-                startup_remainder = self._buffer[startup_match.end():]
+        startup_match = _STARTUP_RETURN.search(tail)
+        if startup_match is not None:
+            full_text = "".join(self._chars)
+            startup_in_full = _STARTUP_RETURN.search(full_text, self._scanned_line_end)
+            if startup_in_full is not None:
+                line_start = full_text.rfind("\n", 0, startup_in_full.start()) + 1
+                output = full_text[:line_start]
+                startup_remainder = full_text[startup_in_full.end():]
                 line_terminated = startup_remainder.startswith("\n")
                 prefix_ok, host_token = _startup_prefix(output)
                 suffix_ok = startup_remainder.strip() == ""
-                self._buffer = ""
+                self._clear_buffer()
                 if not prefix_ok or not suffix_ok:
                     events.append(ParserEvent(
                         ParserEventKind.UNSAFE_STATE,
                         reason="startup-context-unrecognized",
                     ))
-                    continue
+                    return tuple(events)
                 if output:
                     events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
                 self._startup_readiness = True
@@ -368,108 +444,114 @@ class ConsolePromptParser:
                     startup_host_token=host_token,
                     line_terminated=line_terminated,
                 ))
-                continue
+                return tuple(events)
 
-            auth = _AUTH_PROMPT.fullmatch(last_line.strip())
-            if auth is not None:
-                start = self._buffer.rfind(last_line)
-                output = self._buffer[:start]
-                self._buffer = ""
-                if output:
-                    events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
-                events.append(ParserEvent(
-                    ParserEventKind.AUTH_PROMPT,
-                    auth_prompt=_auth_kind(auth.group("label")),
-                ))
-                continue
+        stripped_tail = tail.rstrip()
+        if not stripped_tail:
+            # Advance scanned index past completed blank lines only.
+            last_nl = tail.rfind("\n")
+            if last_nl >= 0:
+                self._scanned_line_end += last_nl + 1
+            return ()
+        last_line = stripped_tail.rsplit("\n", 1)[-1]
 
-            if _INITIAL_DIALOG.search(self._buffer):
-                output = _INITIAL_DIALOG.split(self._buffer, 1)[0]
-                self._buffer = ""
-                if output:
-                    events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
-                events.append(ParserEvent(
-                    ParserEventKind.UNSAFE_STATE,
-                    reason="initial-configuration-dialog",
-                ))
-                continue
+        pagination = _PAGINATION_END.search(last_line)
+        if pagination is not None:
+            if self._pages >= self._max_pagination_pages:
+                self.reset()
+                raise ConsolePaginationLimit("console pagination limit exceeded")
+            self._pages += 1
+            full_text = "".join(self._chars)
+            stripped = full_text.rstrip()
+            full_match = _PAGINATION_END.search(stripped)
+            output = stripped[:full_match.start()] if full_match is not None else ""
+            self._clear_buffer()
+            if output:
+                events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
+            events.append(ParserEvent(ParserEventKind.PAGINATION))
+            return tuple(events)
 
-            if _CONFIG_PROMPT.fullmatch(last_line.strip()):
-                self._buffer = ""
-                events.append(ParserEvent(
-                    ParserEventKind.UNSAFE_STATE,
-                    reason="configuration-mode",
-                ))
-                continue
-
-            if _ROMMON_PROMPT.fullmatch(last_line.strip()):
-                self._buffer = ""
-                events.append(ParserEvent(
-                    ParserEventKind.UNSAFE_STATE,
-                    reason="bootloader-rommon",
-                ))
-                continue
-
-            if _SWITCH_PROMPT.fullmatch(last_line.strip()):
-                self._buffer = ""
+        auth = _AUTH_PROMPT.fullmatch(last_line.strip())
+        if auth is not None:
+            full_text = "".join(self._chars)
+            start = full_text.rfind(last_line)
+            output = full_text[:start]
+            self._clear_buffer()
+            if output and any(
+                _PROMPT.fullmatch(line.strip())
+                for line in output.splitlines()
+                if line.strip()
+            ):
                 events.append(ParserEvent(
                     ParserEventKind.UNSAFE_STATE,
-                    reason="switch-boot-prompt",
+                    reason="prompt-before-auth-prompt",
                 ))
-                continue
+                return tuple(events)
+            if output:
+                events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
+            events.append(ParserEvent(
+                ParserEventKind.AUTH_PROMPT,
+                auth_prompt=_auth_kind(auth.group("label")),
+            ))
+            return tuple(events)
 
-            prompt = _PROMPT.fullmatch(last_line.strip())
-            if prompt is not None:
-                start = self._buffer.rfind(last_line)
-                output = self._buffer[:start]
-                line_terminated = self._buffer.endswith("\n")
-                self._buffer = ""
-                mode = (
-                    PromptMode.PRIVILEGED_EXEC
-                    if prompt.group("suffix") == "#"
-                    else PromptMode.USER_EXEC
+        prompt = _PROMPT.fullmatch(last_line.strip())
+        if prompt is not None:
+            full_text = "".join(self._chars)
+            start = full_text.rfind(last_line)
+            output = full_text[:start]
+            line_terminated = full_text.endswith("\n")
+            self._clear_buffer()
+            mode = (
+                PromptMode.PRIVILEGED_EXEC
+                if prompt.group("suffix") == "#"
+                else PromptMode.USER_EXEC
+            )
+            prompt_text = last_line.strip()
+            if (
+                self._last_prompt_text is not None
+                and (
+                    prompt_text != self._last_prompt_text
+                    or mode is not self._last_prompt_mode
                 )
-                prompt_text = last_line.strip()
-                if (
-                    self._last_prompt_text is not None
-                    and (
-                        prompt_text != self._last_prompt_text
-                        or mode is not self._last_prompt_mode
-                    )
-                ):
-                    self._prompt_collision = True
-                    self._prompt_collision_reason = (
-                        "prompt-identity-changed-between-chunks"
-                    )
-                if output:
-                    collision = self._prompt_collision_for_prefix(
-                        output, prompt_text, mode,
-                    )
-                    if collision is not None:
-                        self._prompt_collision = True
-                        self._prompt_collision_reason = collision
-                    events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
-                self._prompt_candidates += 1
-                if (
-                    self._prompt_candidates + self._prompt_repeats
-                    > MAX_PROMPT_CANDIDATES
-                ):
-                    self._prompt_collision = True
-                    self._prompt_collision_reason = "excessive-prompt-candidates"
-                self._last_prompt_text = prompt_text
-                self._last_prompt_mode = mode
-                self._last_prompt_identity = prompt_identity_token(
-                    prompt_text, mode,
+            ):
+                self._prompt_collision = True
+                self._prompt_collision_reason = (
+                    "prompt-identity-changed-between-chunks"
                 )
-                events.append(ParserEvent(
-                    ParserEventKind.PROMPT,
-                    prompt=prompt_text,
-                    mode=mode,
-                    line_terminated=line_terminated,
-                ))
-                continue
-            break
-        return tuple(events)
+            if output:
+                collision = self._prompt_collision_for_prefix(
+                    output, prompt_text, mode,
+                )
+                if collision is not None:
+                    self._prompt_collision = True
+                    self._prompt_collision_reason = collision
+                events.append(ParserEvent(ParserEventKind.OUTPUT, output=output))
+            self._prompt_candidates += 1
+            if (
+                self._prompt_candidates + self._prompt_repeats
+                > MAX_PROMPT_CANDIDATES
+            ):
+                self._prompt_collision = True
+                self._prompt_collision_reason = "excessive-prompt-candidates"
+            self._last_prompt_text = prompt_text
+            self._last_prompt_mode = mode
+            self._last_prompt_identity = prompt_identity_token(
+                prompt_text, mode,
+            )
+            events.append(ParserEvent(
+                ParserEventKind.PROMPT,
+                prompt=prompt_text,
+                mode=mode,
+                line_terminated=line_terminated,
+            ))
+            return tuple(events)
+
+        # Advance past completed lines so large responses scan in O(N) total.
+        last_nl = tail.rfind("\n")
+        if last_nl >= 0:
+            self._scanned_line_end += last_nl + 1
+        return ()
 
 
 def command_error_present(output: str) -> bool:
@@ -481,7 +563,6 @@ __all__ = [
     "ConsoleOutputLimit",
     "ConsolePaginationLimit",
     "ConsolePromptParser",
-    "ParserEventKind",
     "MAX_PAGINATION_PAGES",
     "MAX_PROMPT_CANDIDATES",
     "MAX_PROMPT_REPEATS",

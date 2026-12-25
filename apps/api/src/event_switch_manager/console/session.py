@@ -30,9 +30,6 @@ from .lease import (
     ConsoleLeaseManager,
     default_lease_manager,
 )
-from .lease import (
-    ConsoleLeaseManager as _LeaseManagerType,
-)
 from .models import ConsoleQueryResult, ConsoleSource, QueryStatus
 from .parser import (
     MAX_PROMPT_CANDIDATES,
@@ -253,7 +250,7 @@ class ConsoleSession:
         self._transport = transport
         self._family = family
         self._profile: ConsoleProfile | None = None
-        self._lease_manager: _LeaseManagerType = (
+        self._lease_manager: ConsoleLeaseManager = (
             lease_manager if lease_manager is not None else default_lease_manager()
         )
         self._owner = owner or f"con-{uuid4()}"
@@ -269,6 +266,10 @@ class ConsoleSession:
         self._state_lock = threading.RLock()
         self._total_response_bytes = 0
         self._max_total_response_bytes = max_total_response_bytes
+        self._max_raw_bytes = max(
+            4 * max_total_response_bytes,
+            2 * max_response_bytes,
+        )
         self._prompt_name: str | None = None
         self._prompt_mode: PromptMode | None = None
         self._redaction_secrets: tuple[str, ...] = ()
@@ -309,6 +310,10 @@ class ConsoleSession:
         self._terminal_collision_reason: str | None = None
         self._auth_prompt_seen = False
         self._authentication_completed = False
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
 
     @property
     def state(self) -> SessionState:
@@ -362,47 +367,52 @@ class ConsoleSession:
     @property
     def terminal_diagnostics(self) -> dict[str, object]:
         """Bounded, content-free terminal telemetry for failure reports."""
-        return {
-            "rx_chunk_count": self._terminal_rx_chunks,
-            "rx_total_bytes": self._terminal_rx_bytes,
-            "rx_chunk_lengths": list(self._terminal_rx_lengths),
-            "rx_offsets_seconds": list(self._terminal_rx_offsets),
-            "parser_event_counts": dict(self._terminal_events),
-            "prompt_candidates": self._terminal_prompt_candidates,
-            "prompt_repeats": self._terminal_prompt_repeats,
-            "prompt_modes": dict(self._terminal_prompt_modes),
-            "prompt_identity_token": self._terminal_prompt_identity,
-            "prompt_collision_reason": self._terminal_collision_reason,
-            "parser_buffer_bytes": self._parser.buffered_bytes,
-            "parser_unconsumed_non_whitespace": (
-                self._parser.has_unconsumed_non_whitespace
-            ),
-            "authentication_prompt_seen": self._auth_prompt_seen,
-            "authentication_completed": self._authentication_completed,
-            "startup_readiness_seen": self._startup_readiness_seen,
-            "startup_host_token": self._startup_host_token,
-            "initial_sync": (
-                self._initial_sync.diagnostics()
-                if self._initial_sync is not None else None
-            ),
-            "sync_boundary_confirmed": self._sync_boundary_confirmed,
-            "sync_boundary_prompt_identity": self._sync_boundary_prompt_identity,
-        }
+        with self._state_lock:
+            return {
+                "rx_chunk_count": self._terminal_rx_chunks,
+                "rx_total_bytes": self._terminal_rx_bytes,
+                "rx_chunk_lengths": list(self._terminal_rx_lengths),
+                "rx_offsets_seconds": list(self._terminal_rx_offsets),
+                "parser_event_counts": dict(self._terminal_events),
+                "prompt_candidates": self._terminal_prompt_candidates,
+                "prompt_repeats": self._terminal_prompt_repeats,
+                "prompt_modes": dict(self._terminal_prompt_modes),
+                "prompt_identity_token": self._terminal_prompt_identity,
+                "prompt_collision_reason": self._terminal_collision_reason,
+                "parser_buffer_bytes": self._parser.buffered_bytes,
+                "parser_unconsumed_non_whitespace": (
+                    self._parser.has_unconsumed_non_whitespace
+                ),
+                "authentication_prompt_seen": self._auth_prompt_seen,
+                "authentication_completed": self._authentication_completed,
+                "startup_readiness_seen": self._startup_readiness_seen,
+                "startup_host_token": self._startup_host_token,
+                "initial_sync": (
+                    self._initial_sync.diagnostics()
+                    if self._initial_sync is not None else None
+                ),
+                "sync_boundary_confirmed": self._sync_boundary_confirmed,
+                "sync_boundary_prompt_identity": (
+                    self._sync_boundary_prompt_identity
+                ),
+            }
 
     def _record_terminal_chunk(self, chunk: str) -> None:
         length = len(chunk.encode("utf-8"))
-        self._terminal_rx_chunks += 1
-        self._terminal_rx_bytes += length
-        if len(self._terminal_rx_lengths) < 64:
-            self._terminal_rx_lengths.append(length)
-            self._terminal_rx_offsets.append(
-                round(time.monotonic() - self._terminal_diag_started, 6),
-            )
+        with self._state_lock:
+            self._terminal_rx_chunks += 1
+            self._terminal_rx_bytes += length
+            if len(self._terminal_rx_lengths) < 64:
+                self._terminal_rx_lengths.append(length)
+                self._terminal_rx_offsets.append(
+                    round(time.monotonic() - self._terminal_diag_started, 6),
+                )
 
     def _record_terminal_event(self, kind: ParserEventKind) -> None:
-        self._terminal_events[kind.value] = (
-            self._terminal_events.get(kind.value, 0) + 1
-        )
+        with self._state_lock:
+            self._terminal_events[kind.value] = (
+                self._terminal_events.get(kind.value, 0) + 1
+            )
 
     @property
     def last_failure(self) -> dict[str, object] | None:
@@ -417,8 +427,6 @@ class ConsoleSession:
     def _record_failure(
         self, stage: str, code: str, exc: BaseException | None = None,
     ) -> None:
-        if self._last_failure is not None:
-            return
         cause = exc
         os_error_type = None
         winerror = None
@@ -432,14 +440,17 @@ class ConsoleSession:
             errno = getattr(cause, "errno", None)
         else:
             cause_type = None
-        self._last_failure = {
-            "stage": stage,
-            "code": code,
-            "exception_type": cause_type,
-            "os_error_type": os_error_type,
-            "winerror": winerror,
-            "errno": errno,
-        }
+        with self._state_lock:
+            if self._last_failure is not None:
+                return
+            self._last_failure = {
+                "stage": stage,
+                "code": code,
+                "exception_type": cause_type,
+                "os_error_type": os_error_type,
+                "winerror": winerror,
+                "errno": errno,
+            }
 
     @property
     def transport_ever_opened(self) -> bool:
@@ -505,8 +516,9 @@ class ConsoleSession:
 
     def extend_discovery_budget(self, seconds: float) -> None:
         """Exclude operator-only wait from the observation I/O deadline."""
-        if seconds > 0 and self._discovery_deadline is not None:
-            self._discovery_deadline += seconds
+        with self._state_lock:
+            if seconds > 0 and self._discovery_deadline is not None:
+                self._discovery_deadline += seconds
 
     def end_discovery(self) -> None:
         with self._state_lock:
@@ -552,6 +564,25 @@ class ConsoleSession:
                 self._family = profile.family
             self._profile = profile
 
+    def _register_secret(self, value: str) -> None:
+        if value and value not in self._redaction_secrets:
+            self._redaction_secrets = (*self._redaction_secrets, value)
+
+    def _validate_and_register_credentials(
+        self, credentials: ConsoleCredentials,
+    ) -> None:
+        validate_console_input("username", credentials.username)
+        validate_console_input("password", credentials.password)
+        if credentials.enable_password is not None:
+            validate_console_input("enable password", credentials.enable_password)
+        for value in (
+            credentials.username,
+            credentials.password,
+            credentials.enable_password,
+        ):
+            if value is not None:
+                self._register_secret(value)
+
     def open(
         self,
         credentials: ConsoleCredentials | None = None,
@@ -575,42 +606,42 @@ class ConsoleSession:
     ) -> None:
         if self._state is not SessionState.DISCONNECTED:
             raise SessionStateError("console session is not disconnected")
+        if self._cancel_event.is_set():
+            raise SessionError("console session was cancelled")
         if credentials is not None:
-            validate_console_input("username", credentials.username)
-            validate_console_input("password", credentials.password)
-            if credentials.enable_password is not None:
-                validate_console_input("enable password", credentials.enable_password)
-            self._redaction_secrets = tuple(
-                value for value in (
-                    credentials.username,
-                    credentials.password,
-                    credentials.enable_password,
-                ) if value is not None
+            self._validate_and_register_credentials(credentials)
+        try:
+            if self.source is ConsoleSource.LIVE_DEVICE:
+                raise LiveDeviceDisabled("live device sessions are disabled in CON-01")
+            if self.source is ConsoleSource.AUTHORIZED_LIVE_LAB:
+                if self._lab_gate is None:
+                    raise LiveDeviceDisabled("authorized live lab requires a lab gate")
+                transport_authorization = getattr(self._transport, "authorization", None)
+                gate_authorization = getattr(self._lab_gate, "authorization", self._lab_gate)
+                if (
+                    transport_authorization is None
+                    or gate_authorization is not transport_authorization
+                ):
+                    raise LiveDeviceDisabled(
+                        "lab gate and transport authorization are not bound",
+                    )
+                self._lab_gate.authorize_open(self._transport)
+            port_identity = self._transport.port_identity
+            if not port_identity:
+                self._state = SessionState.FAILED
+                raise SessionStateError("console transport has no port identity")
+            quality = getattr(self._transport, "identity_quality", "stable")
+            if quality in {"ambiguous", "duplicate"}:
+                raise AmbiguousAdapterIdentity(
+                    "ambiguous adapter identity is not connectable",
+                )
+            endpoint = getattr(self._transport, "lease_endpoint", port_identity)
+            self._lease = self._lease_manager.acquire(
+                port_identity, self._owner, endpoint=endpoint,
             )
-        if self.source is ConsoleSource.LIVE_DEVICE:
-            raise LiveDeviceDisabled("live device sessions are disabled in CON-01")
-        if self.source is ConsoleSource.AUTHORIZED_LIVE_LAB:
-            if self._lab_gate is None:
-                raise LiveDeviceDisabled("authorized live lab requires a lab gate")
-            transport_authorization = getattr(self._transport, "authorization", None)
-            gate_authorization = getattr(self._lab_gate, "authorization", self._lab_gate)
-            if (
-                transport_authorization is None
-                or gate_authorization is not transport_authorization
-            ):
-                raise LiveDeviceDisabled("lab gate and transport authorization are not bound")
-            self._lab_gate.authorize_open(self._transport)
-        port_identity = self._transport.port_identity
-        if not port_identity:
-            self._state = SessionState.FAILED
-            raise SessionStateError("console transport has no port identity")
-        quality = getattr(self._transport, "identity_quality", "stable")
-        if quality in {"ambiguous", "duplicate"}:
-            raise AmbiguousAdapterIdentity("ambiguous adapter identity is not connectable")
-        endpoint = getattr(self._transport, "lease_endpoint", port_identity)
-        self._lease = self._lease_manager.acquire(
-            port_identity, self._owner, endpoint=endpoint,
-        )
+        except Exception:
+            self._redaction_secrets = ()
+            raise
         try:
             self._total_response_bytes = 0
             self._wake_sent = False
@@ -863,14 +894,19 @@ class ConsoleSession:
         kind: AuthPromptKind,
     ) -> str:
         if credentials is not None:
+            value: str | None = None
             if kind is AuthPromptKind.USERNAME:
-                return credentials.username
-            if kind is AuthPromptKind.PASSWORD:
-                return credentials.password
+                value = credentials.username
+            elif kind is AuthPromptKind.PASSWORD:
+                value = credentials.password
+            if value is not None:
+                validate_console_input(kind.value, value)
+                self._register_secret(value)
+                return value
         if self._credential_provider is not None:
             value = self._credential_provider(kind)
             validate_console_input(kind.value, value)
-            self._redaction_secrets = (*self._redaction_secrets, value)
+            self._register_secret(value)
             return value
         raise AuthenticationError("console credentials are required")
 
@@ -896,6 +932,8 @@ class ConsoleSession:
                 session_token=self._write_token,
             )
             return int(sent) if isinstance(sent, int) else len(text.encode("ascii"))
+        if self._lab_gate is not None:
+            self._lab_gate.authorize_send(operation, text, query)
         self._transport.write(text)
         return len(text.encode("ascii"))
 
@@ -928,6 +966,8 @@ class ConsoleSession:
             self._state = SessionState.AUTHENTICATING
             self._drain_auth_prompt_padding()
             if read.auth is AuthPromptKind.USERNAME:
+                if attempts >= 2:
+                    raise AuthenticationError("console authentication failed")
                 value = self._credential_value(credentials, AuthPromptKind.USERNAME)
                 self._drain_auth_prompt_padding()
                 if time.monotonic() >= auth_deadline:
@@ -1041,13 +1081,16 @@ class ConsoleSession:
         deadline = time.monotonic() + self._auth_timeout
         self._send("enable\r", ConsoleSendOperation.ENABLE)
         read = self._read_for_prompt(timeout=max(0.001, deadline - time.monotonic()))
-        if read.auth is AuthPromptKind.PASSWORD:
+        if read.auth in {AuthPromptKind.PASSWORD, AuthPromptKind.ENABLE_PASSWORD}:
             self._drain_auth_prompt_padding()
-            value = enable_password or self._credential_value(
-                None, AuthPromptKind.ENABLE_PASSWORD,
+            value = (
+                enable_password
+                if enable_password is not None
+                else self._credential_value(None, AuthPromptKind.ENABLE_PASSWORD)
             )
             self._drain_auth_prompt_padding()
             validate_console_input("enable password", value)
+            self._register_secret(value)
             if time.monotonic() >= deadline:
                 raise EnableError("enable authentication budget expired")
             self._send(value + "\r", ConsoleSendOperation.ENABLE_PASSWORD)
@@ -1069,6 +1112,11 @@ class ConsoleSession:
             try:
                 self._enable(None)
             except Exception as exc:
+                self._record_failure(
+                    "authentication",
+                    getattr(exc, "code", type(exc).__name__),
+                    exc,
+                )
                 self._fail()
                 if isinstance(exc, SessionError):
                     raise
@@ -1166,6 +1214,12 @@ class ConsoleSession:
         previous_state = self._state
         self._state = SessionState.QUERYING
         self._parser.reset()
+        with self._state_lock:
+            if (
+                self._last_failure is not None
+                and self._last_failure.get("code") == "device-command-error"
+            ):
+                self._last_failure = None
         self._active_query = query
         started = time.monotonic()
         execution_started: float | None = None
@@ -1188,10 +1242,24 @@ class ConsoleSession:
                     int(getattr(self._transport, "last_write_bytes", 0) or 0),
                 )
             command_sent = command_sent or sent_bytes > 0
+            cause = exc.__cause__
+            if isinstance(exc, ConsoleTimeout):
+                failure_status = QueryStatus.TIMEOUT
+            elif isinstance(exc, TransportDisconnected) or isinstance(
+                cause, TransportDisconnected,
+            ):
+                failure_status = QueryStatus.DISCONNECTED
+            else:
+                failure_status = QueryStatus.FAILED
+            unknown_tag = (
+                "bootstrap-query-failed"
+                if query in BOOTSTRAP_QUERIES
+                else f"{query.value}-query-failed"
+            )
             return ConsoleQueryResult(
                 query=query,
                 command=spec.command,
-                status=QueryStatus.FAILED,
+                status=failure_status,
                 duration_seconds=round(
                     time.monotonic() - (execution_started or started), 6,
                 ),
@@ -1203,7 +1271,7 @@ class ConsoleSession:
                 ),
                 failure_stage=stage,
                 failure_code=getattr(exc, "code", type(exc).__name__),
-                unknown_fields=("bootstrap-query-failed",),
+                unknown_fields=(unknown_tag,),
             )
 
         try:
@@ -1293,6 +1361,8 @@ class ConsoleSession:
             if isinstance(exc, SessionError):
                 raise
             raise SessionError("console operation failed") from exc
+        finally:
+            self._active_query = None
 
     def _drain_pending_whitespace(self, deadline: float) -> bool:
         """Drain pending bytes only when they are terminal whitespace."""
@@ -1325,39 +1395,149 @@ class ConsoleSession:
                 deadlines.append(time.monotonic() + max(0.0, remaining))
         return min(deadlines)
 
+    def _compute_read_limit(
+        self,
+        deadline: float,
+        candidate: _PromptRead | None,
+    ) -> float:
+        read_limit = max(0.001, deadline - time.monotonic())
+        read_limit = min(read_limit, 0.1)
+        if candidate is not None and self._completion_policy is not None:
+            read_limit = min(
+                read_limit,
+                max(0.001, self._completion_policy.next_check_seconds()),
+            )
+        return read_limit
+
+    def _finalize_candidate(
+        self,
+        candidate: _PromptRead,
+    ) -> _PromptRead | None:
+        self._check_discovery_budget()
+        if self._lab_gate is not None:
+            self._lab_gate.check_active()
+        if self._parser.prompt_collision:
+            self._terminal_collision_reason = (
+                self._parser.prompt_collision_reason or "prompt-collision"
+            )
+            raise AmbiguousConsoleOutput(
+                "prompt-like text occurred in command output",
+            )
+        pending_fn = getattr(self._transport, "pending_data", None)
+        pending = bool(pending_fn()) if callable(pending_fn) else False
+        if pending:
+            # Bluetooth may deliver the terminal CR/LF/space after the prompt
+            # candidate.  Use a short fresh grace window clamped by outer
+            # budgets rather than the already-expired prompt deadline.
+            drain_deadline = time.monotonic() + 0.05
+            if self._discovery_deadline is not None:
+                drain_deadline = min(drain_deadline, self._discovery_deadline)
+            if self._lab_gate is not None:
+                remaining = self._lab_gate.remaining_seconds()
+                if remaining is not None:
+                    drain_deadline = min(
+                        drain_deadline, time.monotonic() + max(0.0, remaining),
+                    )
+            if not self._drain_pending_whitespace(drain_deadline):
+                raise AmbiguousConsoleOutput("late non-whitespace terminal data")
+            pending = bool(pending_fn()) if callable(pending_fn) else False
+        if not pending and not self._parser.has_unconsumed_non_whitespace:
+            return candidate
+        return None
+
+    def _handle_parser_event(
+        self,
+        event: object,
+        *,
+        output: str,
+        candidate: _PromptRead | None,
+        allow_pagination: bool,
+        deadline: float,
+    ) -> tuple[str, _PromptRead | None, _PromptRead | None]:
+        from .parser import ParserEvent
+
+        assert isinstance(event, ParserEvent)
+        self._record_terminal_event(event.kind)
+        if event.kind is ParserEventKind.OUTPUT:
+            output += event.output
+            self._total_response_bytes += len(event.output.encode("utf-8"))
+            if self._total_response_bytes > self._max_total_response_bytes:
+                raise ConsoleOutputLimit("console session output limit exceeded")
+            return output, candidate, None
+        if event.kind is ParserEventKind.STARTUP_READY:
+            raise UnsafeConsoleState("unexpected startup readiness text")
+        if event.kind is ParserEventKind.AUTH_PROMPT:
+            self._auth_prompt_seen = True
+            if candidate is not None:
+                raise AmbiguousConsoleOutput("duplicate terminal response")
+            return output, candidate, _PromptRead(output, None, event.auth_prompt)
+        if event.kind is ParserEventKind.PAGINATION:
+            if candidate is not None:
+                raise AmbiguousConsoleOutput("pagination after prompt")
+            if not allow_pagination:
+                raise UnsafeConsoleState("unexpected console pagination")
+            if not self._drain_pending_whitespace(deadline):
+                raise AmbiguousConsoleOutput(
+                    "pagination marker occurred with pending terminal data",
+                )
+            self._check_discovery_budget()
+            self._send(
+                " ",
+                ConsoleSendOperation.PAGINATION,
+                query=self._active_query,
+            )
+            return output, candidate, None
+        if event.kind is ParserEventKind.PROMPT:
+            self._last_prompt_read_saw_data = True
+            if candidate is not None:
+                if (
+                    candidate.prompt != event.prompt
+                    or candidate.mode is not event.mode
+                ):
+                    self._parser.mark_prompt_collision(
+                        "prompt-identity-changed-between-candidates",
+                    )
+                interstitial = output[len(candidate.output):]
+                if interstitial.strip():
+                    self._parser.mark_prompt_collision(
+                        "output-between-prompt-candidates",
+                    )
+            if self._parser.prompt_candidates > MAX_PROMPT_CANDIDATES:
+                self._parser.mark_prompt_collision("excessive-prompt-candidates")
+            with self._state_lock:
+                self._terminal_prompt_candidates = self._parser.prompt_candidates
+                self._terminal_prompt_repeats = self._parser.prompt_repeats
+                mode_key = event.mode.value if event.mode is not None else "unknown"
+                self._terminal_prompt_modes[mode_key] = (
+                    self._terminal_prompt_modes.get(mode_key, 0) + 1
+                )
+                self._terminal_prompt_identity = self._parser.last_prompt_identity
+            candidate = _PromptRead(output, event.mode, None, event.prompt)
+            if self._completion_policy is not None:
+                self._completion_policy.candidate_seen()
+            return output, candidate, None
+        if event.kind is ParserEventKind.UNSAFE_STATE:
+            raise UnsafeConsoleState(event.reason or "unsafe console state")
+        return output, candidate, None
+
     def _read_for_prompt(
         self,
         *,
         allow_pagination: bool = False,
-        allow_startup_readiness: bool = False,
         timeout: float | None = None,
     ) -> _PromptRead:
+        reset_policy = getattr(self._completion_policy, "reset", None)
+        if callable(reset_policy):
+            reset_policy()
         deadline = self._read_deadline(timeout=timeout)
         self._last_prompt_read_saw_data = False
         self._last_prompt_raw_bytes = 0
         output = ""
         candidate: _PromptRead | None = None
-        startup_candidate: _PromptRead | None = None
-        startup_candidate_at = 0.0
         while time.monotonic() < deadline:
             self._check_discovery_budget()
             pending_fn = getattr(self._transport, "pending_data", None)
             pending = bool(pending_fn()) if callable(pending_fn) else False
-            if startup_candidate is not None:
-                if self._parser.prompt_collision:
-                    raise AmbiguousConsoleOutput(
-                        "prompt collision after startup candidate",
-                    )
-                if self._parser.has_unconsumed_non_whitespace:
-                    raise AmbiguousConsoleOutput(
-                        "unknown terminal data after startup candidate",
-                    )
-                if (
-                    not pending
-                    and time.monotonic() - startup_candidate_at
-                    >= self._startup_quiet_seconds
-                ):
-                    return startup_candidate
             if candidate is not None and not pending:
                 policy_ready = (
                     self._completion_policy is None
@@ -1375,151 +1555,30 @@ class ConsoleSession:
                             "prompt-like text occurred in command output",
                         )
                     return candidate
-            read_limit = max(0.001, deadline - time.monotonic())
-            if startup_candidate is not None:
-                read_limit = min(
-                    read_limit,
-                    max(
-                        0.001,
-                        self._startup_quiet_seconds
-                        - (time.monotonic() - startup_candidate_at),
-                    ),
-                )
-            if self._lab_gate is not None:
-                # Poll cancellation/expiry without ever using the full command
-                # deadline for one blocking pySerial read.
-                read_limit = min(read_limit, 0.1)
-                if candidate is not None and self._completion_policy is not None:
-                    read_limit = min(
-                        read_limit,
-                        max(0.001, self._completion_policy.next_check_seconds()),
-                    )
+            read_limit = self._compute_read_limit(deadline, candidate)
             chunk = self._transport.read_chunk(read_limit)
             if not chunk:
                 continue
             self._record_terminal_chunk(chunk)
             chunk_bytes = len(chunk.encode("utf-8"))
             self._last_prompt_raw_bytes += chunk_bytes
+            if self._last_prompt_raw_bytes > self._max_raw_bytes:
+                raise ConsoleOutputLimit("console raw byte limit exceeded")
             if self._active_query is not None:
                 self._query_raw_bytes += chunk_bytes
             self._last_prompt_read_saw_data = True
             if self._completion_policy is not None:
                 self._completion_policy.observe_chunk(chunk)
             for event in self._parser.feed(chunk):
-                self._record_terminal_event(event.kind)
-                if event.kind is ParserEventKind.OUTPUT:
-                    if (
-                        startup_candidate is not None
-                        and event.output.strip()
-                    ):
-                        raise AmbiguousConsoleOutput(
-                            "unknown output after startup candidate",
-                        )
-                    output += event.output
-                    self._total_response_bytes += len(event.output.encode("utf-8"))
-                    if self._total_response_bytes > self._max_total_response_bytes:
-                        raise ConsoleOutputLimit("console session output limit exceeded")
-                elif event.kind is ParserEventKind.STARTUP_READY:
-                    if not allow_startup_readiness:
-                        raise UnsafeConsoleState(
-                            "unexpected startup readiness text",
-                        )
-                    if startup_candidate is not None:
-                        raise AmbiguousConsoleOutput(
-                            "duplicate startup readiness candidate",
-                        )
-                    if candidate is not None:
-                        raise AmbiguousConsoleOutput(
-                            "startup readiness after a prompt candidate",
-                        )
-                    self._startup_host_token = event.startup_host_token
-                    startup_candidate = _PromptRead(
-                        output,
-                        None,
-                        None,
-                        startup_ready=True,
-                        startup_reason=event.reason,
-                        startup_host_token=event.startup_host_token,
-                    )
-                    startup_candidate_at = time.monotonic()
-                elif event.kind is ParserEventKind.AUTH_PROMPT:
-                    if startup_candidate is not None:
-                        raise AmbiguousConsoleOutput(
-                            "authentication prompt after startup candidate",
-                        )
-                    self._auth_prompt_seen = True
-                    if candidate is not None:
-                        raise AmbiguousConsoleOutput("duplicate terminal response")
-                    return _PromptRead(output, None, event.auth_prompt)
-                elif event.kind is ParserEventKind.PAGINATION:
-                    if startup_candidate is not None:
-                        raise AmbiguousConsoleOutput(
-                            "pagination after startup candidate",
-                        )
-                    if candidate is not None:
-                        raise AmbiguousConsoleOutput("pagination after prompt")
-                    if not allow_pagination:
-                        raise UnsafeConsoleState("unexpected console pagination")
-                    if not self._drain_pending_whitespace(deadline):
-                        raise AmbiguousConsoleOutput(
-                            "pagination marker occurred with pending terminal data",
-                        )
-                    self._send(
-                        " ",
-                        ConsoleSendOperation.PAGINATION,
-                        query=self._active_query,
-                    )
-                elif event.kind is ParserEventKind.PROMPT:
-                    if startup_candidate is not None:
-                        raise AmbiguousConsoleOutput(
-                            "EXEC prompt after startup candidate",
-                        )
-                    self._last_prompt_read_saw_data = True
-                    if candidate is not None:
-                        if (
-                            candidate.prompt != event.prompt
-                            or candidate.mode is not event.mode
-                        ):
-                            self._parser.mark_prompt_collision(
-                                "prompt-identity-changed-between-candidates",
-                            )
-                        interstitial = output[len(candidate.output):]
-                        if interstitial.strip():
-                            self._parser.mark_prompt_collision(
-                                "output-between-prompt-candidates",
-                            )
-                    if self._parser.prompt_candidates > MAX_PROMPT_CANDIDATES:
-                        self._parser.mark_prompt_collision(
-                            "excessive-prompt-candidates",
-                        )
-                    self._terminal_prompt_candidates = (
-                        self._parser.prompt_candidates
-                    )
-                    self._terminal_prompt_repeats = self._parser.prompt_repeats
-                    mode_key = event.mode.value if event.mode is not None else "unknown"
-                    self._terminal_prompt_modes[mode_key] = (
-                        self._terminal_prompt_modes.get(mode_key, 0) + 1
-                    )
-                    self._terminal_prompt_identity = (
-                        self._parser.last_prompt_identity
-                    )
-                    candidate = _PromptRead(
-                        output, event.mode, None, event.prompt,
-                    )
-                    if self._completion_policy is not None:
-                        self._completion_policy.candidate_seen()
-                elif event.kind is ParserEventKind.UNSAFE_STATE:
-                    raise UnsafeConsoleState(event.reason or "unsafe console state")
-            if startup_candidate is not None:
-                startup_candidate_at = time.monotonic()
-                if self._parser.prompt_collision:
-                    raise AmbiguousConsoleOutput(
-                        "prompt collision after startup candidate",
-                    )
-                if self._parser.has_unconsumed_non_whitespace:
-                    raise AmbiguousConsoleOutput(
-                        "unknown terminal data after startup candidate",
-                    )
+                output, candidate, auth_read = self._handle_parser_event(
+                    event,
+                    output=output,
+                    candidate=candidate,
+                    allow_pagination=allow_pagination,
+                    deadline=deadline,
+                )
+                if auth_read is not None:
+                    return auth_read
             if candidate is not None and self._parser.prompt_collision:
                 self._terminal_collision_reason = (
                     self._parser.prompt_collision_reason or "prompt-collision"
@@ -1533,77 +1592,57 @@ class ConsoleSession:
             self._completion_policy is None
             or self._completion_policy.candidate_ready()
         ):
-            self._check_discovery_budget()
-            if self._lab_gate is not None:
-                self._lab_gate.check_active()
-            pending_fn = getattr(self._transport, "pending_data", None)
-            pending = bool(pending_fn()) if callable(pending_fn) else False
-            if pending:
-                # Bluetooth may deliver the terminal CR/LF/space after the
-                # prompt candidate.  Consume only bounded terminal whitespace;
-                # non-whitespace still fails closed.
-                if not self._drain_pending_whitespace(deadline):
-                    raise AmbiguousConsoleOutput(
-                        "late non-whitespace terminal data",
-                    )
-                pending = bool(pending_fn()) if callable(pending_fn) else False
-            if not pending and not self._parser.has_unconsumed_non_whitespace:
-                return candidate
+            finalized = self._finalize_candidate(candidate)
+            if finalized is not None:
+                return finalized
         self._check_discovery_budget()
         if self._lab_gate is not None:
             self._lab_gate.check_active()
         raise ConsoleTimeout("console prompt timeout")
 
-    def close(self) -> None:
-        with self._state_lock:
-            if self._state in {SessionState.CLOSED, SessionState.DISCONNECTED}:
-                return
-            self._state = SessionState.CLOSING
-            cleanup_error: Exception | None = None
-            try:
-                self._transport.close()
-            except Exception as exc:
-                cleanup_error = exc
-            self._redaction_secrets = ()
-            if cleanup_error is None:
-                lease = self._lease
-                self._lease = None
-                if lease is not None:
-                    try:
-                        lease.release()
-                    except Exception as exc:
-                        cleanup_error = exc
-            if cleanup_error is not None:
-                # Keep the lease when the transport may still own the OS
-                # endpoint. A later close() may retry cleanup.
-                self._state = SessionState.FAILED
-                raise SessionCleanupError("console cleanup failed") from cleanup_error
-            self._state = SessionState.CLOSED
-
-    def _fail(self, *, preserve_primary: bool = False) -> None:
+    def _cleanup_resources(self) -> Exception | None:
         cleanup_error: Exception | None = None
-        self._state = SessionState.FAILED
         try:
             self._transport.close()
         except Exception as exc:
             cleanup_error = exc
         self._redaction_secrets = ()
-        if cleanup_error is None:
-            lease = self._lease
-            self._lease = None
-            if lease is not None:
-                try:
-                    lease.release()
-                except Exception as exc:
-                    cleanup_error = exc
+        if cleanup_error is None and self._lease is not None:
+            try:
+                self._lease.release()
+            except Exception as exc:
+                cleanup_error = exc
+            else:
+                self._lease = None
         if cleanup_error is not None:
             self._cleanup_error = {
                 "stage": "cleanup",
                 "code": "cleanup-failed",
                 "exception_type": type(cleanup_error).__name__,
             }
-            if not preserve_primary:
+        else:
+            self._cleanup_error = None
+        return cleanup_error
+
+    def close(self) -> None:
+        with self._state_lock:
+            if self._state in {SessionState.CLOSED, SessionState.DISCONNECTED}:
+                self._redaction_secrets = ()
+                return
+            self._state = SessionState.CLOSING
+            cleanup_error = self._cleanup_resources()
+            if cleanup_error is not None:
+                # Keep the lease when the transport or release may still own the
+                # OS endpoint.  A later close() may retry cleanup.
+                self._state = SessionState.FAILED
                 raise SessionCleanupError("console cleanup failed") from cleanup_error
+            self._state = SessionState.CLOSED
+
+    def _fail(self) -> None:
+        self._state = SessionState.FAILED
+        cleanup_error = self._cleanup_resources()
+        if cleanup_error is not None:
+            raise SessionCleanupError("console cleanup failed") from cleanup_error
 
     def __enter__(self) -> ConsoleSession:
         return self
@@ -1623,6 +1662,7 @@ def _strip_echo(output: str, command: str) -> str:
 
 __all__ = [
     "AmbiguousAdapterIdentity",
+    "AmbiguousConsoleOutput",
     "AuthenticationError",
     "ConsoleCredentials",
     "ConsoleOperatorAbort",
@@ -1643,6 +1683,8 @@ __all__ = [
     "SessionError",
     "SessionState",
     "SessionStateError",
+    "UnexpectedAuthPrompt",
+    "UnexpectedConsolePrompt",
     "UnsafeConsoleState",
     "validate_console_input",
 ]

@@ -44,14 +44,23 @@ class LiveCompletionPolicy:
     def candidate_ready(self) -> bool:
         if self._candidate_at is None:
             return False
-        reference = self._last_chunk_at or self._candidate_at
+        reference = max(
+            t for t in (self._last_chunk_at, self._candidate_at) if t is not None
+        )
         return time.monotonic() - reference >= self.quiet_seconds
 
     def next_check_seconds(self) -> float:
         if self._candidate_at is None:
             return self.quiet_seconds
-        reference = self._last_chunk_at or self._candidate_at
+        reference = max(
+            t for t in (self._last_chunk_at, self._candidate_at) if t is not None
+        )
         return max(0.001, self.quiet_seconds - (time.monotonic() - reference))
+
+    def reset(self) -> None:
+        self._last_chunk_at = None
+        self._candidate_at = None
+        self._chunks = 0
 
     @property
     def chunk_count(self) -> int:

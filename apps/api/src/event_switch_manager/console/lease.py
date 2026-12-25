@@ -16,7 +16,6 @@ from uuid import UUID, uuid4
 OS_EXCLUSIVITY_STATUS = "NOT_VERIFIED"
 
 _COM_NAME = re.compile(r"^(?:\\\\\.\\)?com(\d+)$", re.IGNORECASE)
-_POSIX_TTY = re.compile(r"^/dev/tty[a-z0-9._-]+$", re.IGNORECASE)
 
 
 def normalize_endpoint(value: str) -> str:
@@ -27,8 +26,6 @@ def normalize_endpoint(value: str) -> str:
     com = _COM_NAME.fullmatch(text)
     if com is not None:
         return f"com{com.group(1)}"
-    if _POSIX_TTY.fullmatch(text):
-        return text.casefold()
     return text.casefold()
 
 

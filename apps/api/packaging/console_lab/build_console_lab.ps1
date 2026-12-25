@@ -9,11 +9,13 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..")).Path
 $apiRoot = Join-Path $repoRoot "apps\api"
 $srcRoot = Join-Path $apiRoot "src"
-$outputRoot = if ($OutputRoot) { (Resolve-Path $OutputRoot -ErrorAction SilentlyContinue).Path } else { Join-Path $apiRoot "dist-console-lab" }
-if (-not $outputRoot) { $outputRoot = [IO.Path]::GetFullPath($OutputRoot) }
+$outputRoot = if ($OutputRoot) {
+    $resolved = Resolve-Path -LiteralPath $OutputRoot -ErrorAction SilentlyContinue
+    if ($null -ne $resolved) { $resolved.Path } else { [IO.Path]::GetFullPath($OutputRoot) }
+} else {
+    Join-Path $apiRoot "dist-console-lab"
+}
 $buildRoot = Join-Path $apiRoot "build\console-lab"
-$stageRoot = Join-Path $buildRoot "stage"
-$stageInstructions = Join-Path $stageRoot "instructions"
 $packageName = "EventSwitchManager-ConsoleLab"
 $packageDir = Join-Path $outputRoot $packageName
 $exePath = Join-Path $packageDir "$packageName.exe"
@@ -32,37 +34,48 @@ if (-not (Get-Command $Python -ErrorAction SilentlyContinue)) {
     throw "Python executable not found: $Python"
 }
 $pythonExe = (Get-Command $Python).Source
-$gitSha = (& git -C $repoRoot rev-parse HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $gitSha) { $gitSha = "unknown" }
+$prevErrorAction = $ErrorActionPreference
+try {
+    $ErrorActionPreference = "Continue"
+    $gitSha = (& git -C $repoRoot rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $gitSha -or $gitSha -eq "unknown") {
+        throw "Failed to resolve Git HEAD SHA for ConsoleLab build."
+    }
+    $gitSha = "$gitSha".Trim()
+    $pythonVersion = (& $pythonExe --version 2>&1 | Out-String).Trim()
+    $version = (& $pythonExe -c "from importlib.metadata import version; print(version('event-switch-manager'))" 2>$null | Out-String).Trim()
+    if (-not $version) { $version = "0.1.0" }
+    $pyserialVersion = (& $pythonExe -c "import serial; print(serial.__version__)" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $pyserialVersion) {
+        throw "pyserial is required to build ConsoleLab."
+    }
+} finally {
+    $ErrorActionPreference = $prevErrorAction
+}
 $builtAt = (Get-Date).ToUniversalTime().ToString("o")
-$pythonVersion = (& $pythonExe --version 2>&1 | Out-String).Trim()
-$version = (& $pythonExe -c "from importlib.metadata import version; print(version('event-switch-manager'))" 2>$null | Out-String).Trim()
-if (-not $version) { $version = "0.1.0" }
-$pyserialVersion = (& $pythonExe -c "import serial; print(serial.__version__)" 2>$null | Out-String).Trim()
 
 if (-not (Test-Path $guiLauncher)) { throw "ConsoleLab GUI launcher is missing." }
 if (-not (Test-Path $cliLauncher)) { throw "ConsoleLab CLI launcher is missing." }
 if (-not (Test-Path $instructions)) { throw "ConsoleLab instructions are missing." }
 if (-not (Test-Path $acceptance)) { throw "H0-H4 acceptance template is missing." }
 
-foreach ($path in @($buildRoot, $stageRoot, $stageInstructions)) {
-    if (Test-Path $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-}
+if (Test-Path $buildRoot) { Remove-Item -LiteralPath $buildRoot -Recurse -Force }
 if (Test-Path $packageDir) { Remove-Item -LiteralPath $packageDir -Recurse -Force }
 if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-New-Item -ItemType Directory -Force -Path $stageInstructions, $outputRoot | Out-Null
-Copy-Item -LiteralPath $instructions -Destination (Join-Path $stageInstructions "README.zh-CN.txt") -Force
-Copy-Item -LiteralPath $acceptance -Destination (Join-Path $stageInstructions "H0-H4-ACCEPTANCE-TEMPLATE.txt") -Force
+New-Item -ItemType Directory -Force -Path $buildRoot, $outputRoot | Out-Null
 
 $srcSpec = $srcRoot.Replace("\", "/")
 $guiSpec = $guiLauncher.Replace("\", "/")
 $cliSpec = $cliLauncher.Replace("\", "/")
 $specContent = @"
 # -*- mode: python ; coding: utf-8 -*-
+import sys
 from PyInstaller.utils.hooks import collect_submodules
 
 src = r"$srcSpec"
-hidden = (
+if src not in sys.path:
+    sys.path.insert(0, src)
+hidden_common = (
     collect_submodules("event_switch_manager.lab_runner")
     + collect_submodules("event_switch_manager.console")
     + collect_submodules("serial")
@@ -71,18 +84,20 @@ hidden = (
         "serial.tools.list_ports",
         "serial.tools.list_ports_windows",
         "serial.tools.list_ports_linux",
-        "tkinter", "tkinter.ttk", "tkinter.messagebox", "tkinter.scrolledtext",
     ]
 )
+hidden_gui = hidden_common + [
+    "tkinter", "tkinter.ttk", "tkinter.messagebox", "tkinter.scrolledtext",
+]
 a_gui = Analysis(
     [r"$guiSpec"], pathex=[src], binaries=[], datas=[],
-    hiddenimports=hidden, hookspath=[], hooksconfig={}, runtime_hooks=[],
+    hiddenimports=hidden_gui, hookspath=[], hooksconfig={}, runtime_hooks=[],
     excludes=[], noarchive=False, optimize=0,
 )
 a_cli = Analysis(
     [r"$cliSpec"], pathex=[src], binaries=[], datas=[],
-    hiddenimports=hidden, hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=[], noarchive=False, optimize=0,
+    hiddenimports=hidden_common, hookspath=[], hooksconfig={}, runtime_hooks=[],
+    excludes=["tkinter"], noarchive=False, optimize=0,
 )
 pyz_gui = PYZ(a_gui.pure)
 pyz_cli = PYZ(a_cli.pure)
@@ -106,7 +121,6 @@ coll = COLLECT(
     strip=False, upx=False, name="$packageName",
 )
 "@
-New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
 [IO.File]::WriteAllText($specPath, $specContent, (New-Object System.Text.UTF8Encoding($false)))
 $pyInstallerArgs = @(
     "-m", "PyInstaller",

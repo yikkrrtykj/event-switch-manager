@@ -19,27 +19,21 @@ def _sha256(path: Path) -> str:
 
 
 def _pe_subsystem(path: Path) -> int:
-    data = path.read_bytes()
-    if len(data) < 0x40 or data[:2] != b"MZ":
+    with path.open("rb") as handle:
+        dos_header = handle.read(0x40)
+        if len(dos_header) < 0x40 or dos_header[:2] != b"MZ":
+            raise ValueError("not a PE file")
+        pe_offset = struct.unpack_from("<I", dos_header, 0x3C)[0]
+        handle.seek(pe_offset)
+        pe_header = handle.read(24 + 70)
+    if len(pe_header) < 24 + 70 or pe_header[:4] != b"PE\0\0":
         raise ValueError("not a PE file")
-    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe_offset:pe_offset + 4] != b"PE\0\0":
-        raise ValueError("not a PE file")
-    optional = pe_offset + 24
-    return struct.unpack_from("<H", data, optional + 68)[0]
+    return int(struct.unpack_from("<H", pe_header, 24 + 68)[0])
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--package", required=True)
-    parser.add_argument("--report", required=True)
-    args = parser.parse_args()
-    package = Path(args.package).resolve()
-    gui_exe = package / "EventSwitchManager-ConsoleLab.exe"
-    cli_exe = package / "EventSwitchManager-ConsoleLab-CLI.exe"
-    checks: list[str] = []
-    errors: list[str] = []
-
+def _check_layout(
+    package: Path, gui_exe: Path, cli_exe: Path, checks: list[str], errors: list[str],
+) -> None:
     for name, path in (("gui-executable", gui_exe), ("cli-executable", cli_exe)):
         if path.exists():
             checks.append(name)
@@ -57,7 +51,7 @@ def main() -> int:
             errors.append(f"missing-{name}")
     nested_zips = [
         item for item in package.rglob("*.zip")
-        if "_internal" not in item.parts and item.name != "base_library.zip"
+        if item.relative_to(package).as_posix() != "_internal/base_library.zip"
     ]
     if nested_zips:
         errors.append("nested-zip-present")
@@ -76,18 +70,187 @@ def main() -> int:
     else:
         checks.append("no-host-python-node")
 
+
+def _check_manifest(package: Path, checks: list[str], errors: list[str]) -> None:
     manifest = package / "DEPENDENCIES-SHA256SUMS.txt"
-    if manifest.exists():
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            digest, _, relative = line.partition("  ")
-            target = package / relative
-            if not target.is_file() or _sha256(target) != digest:
-                errors.append(f"dependency-manifest-mismatch:{relative}")
-                break
+    if not manifest.exists():
+        return
+    excluded = {
+        manifest.resolve(),
+        (package / "EventSwitchManager-ConsoleLab-build-record.json").resolve(),
+        (package / "SHA256SUMS.runtime").resolve(),
+    }
+    listed: set[Path] = set()
+    lines = [line for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not lines:
+        errors.append("dependency-manifest-empty")
+        return
+    for line in lines:
+        digest, sep, relative = line.partition("  ")
+        if not sep or not digest or not relative:
+            errors.append("dependency-manifest-malformed")
+            return
+        rel_path = Path(relative)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            errors.append(f"dependency-manifest-traversal:{relative}")
+            return
+        target = (package / rel_path).resolve()
+        try:
+            target.relative_to(package)
+        except ValueError:
+            errors.append(f"dependency-manifest-traversal:{relative}")
+            return
+        if not target.is_file() or _sha256(target) != digest:
+            errors.append(f"dependency-manifest-mismatch:{relative}")
+            return
+        listed.add(target)
+    actual = {
+        item.resolve() for item in package.rglob("*")
+        if item.is_file() and item.resolve() not in excluded
+    }
+    if actual != listed:
+        errors.append("dependency-manifest-file-set-mismatch")
+        return
+    checks.append("dependency-manifest-integrity")
+
+
+def _check_build_record(
+    package: Path, gui_exe: Path, cli_exe: Path, checks: list[str], errors: list[str],
+) -> None:
+    record_path = package / "EventSwitchManager-ConsoleLab-build-record.json"
+    if not record_path.exists():
+        return
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            errors.append("build-record-invalid")
+            return
+        if gui_exe.exists() and record.get("executable_sha256") == _sha256(gui_exe):
+            checks.append("gui-record-sha")
         else:
-            checks.append("dependency-manifest-integrity")
+            errors.append("gui-record-sha-mismatch")
+        if cli_exe.exists() and record.get("cli_executable_sha256") == _sha256(cli_exe):
+            checks.append("cli-record-sha")
+        else:
+            errors.append("cli-record-sha-mismatch")
+        manifest = package / "DEPENDENCIES-SHA256SUMS.txt"
+        expected_manifest_sha = record.get("dependencies_manifest_sha256")
+        if (
+            manifest.exists()
+            and isinstance(expected_manifest_sha, str)
+            and expected_manifest_sha == _sha256(manifest)
+        ):
+            checks.append("dependency-manifest-sha")
+        else:
+            errors.append("dependency-manifest-sha-mismatch")
+        if record.get("delivery_layout") == "onedir-single-extraction":
+            checks.append("single-extraction-layout")
+        else:
+            errors.append("single-extraction-layout-missing")
+        if record.get("artifact_contains_build_zip") is False:
+            checks.append("no-build-zip-in-user-artifact")
+        else:
+            errors.append("build-zip-must-be-separate")
+    except (OSError, ValueError, AttributeError):
+        errors.append("build-record-invalid")
+
+
+def _run_gui_smoke(package: Path, gui_exe: Path, checks: list[str], errors: list[str]) -> None:
+    if not gui_exe.exists():
+        return
+    gui_report = package.parent / "EventSwitchManager-ConsoleLab-gui-smoke.json"
+    try:
+        gui_result = subprocess.run(
+            [
+                str(gui_exe), "--gui-smoke",
+                "--gui-smoke-report", str(gui_report),
+            ],
+            capture_output=True, timeout=60, check=False,
+        )
+        if gui_result.returncode != 0:
+            errors.append(f"gui-smoke-exit-{gui_result.returncode}")
+        elif not gui_report.exists():
+            errors.append("gui-smoke-report-missing")
+        else:
+            payload = json.loads(gui_report.read_text(encoding="utf-8"))
+            if (
+                isinstance(payload, dict)
+                and payload.get("status") == "passed"
+                and payload.get("real_serial_opened") == "NO"
+            ):
+                checks.append("gui-smoke")
+            else:
+                errors.append("gui-smoke-not-passed")
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        errors.append("gui-smoke-failed")
+    finally:
+        try:
+            gui_report.unlink()
+        except OSError:
+            pass
+
+
+def _run_cli_checks(cli_exe: Path, checks: list[str], errors: list[str]) -> None:
+    if not cli_exe.exists():
+        return
+    for name, command in (
+        ("cli-artifact-check", [str(cli_exe), "--artifact-check"]),
+        ("cli-self-test", [str(cli_exe), "--self-test"]),
+        ("cli-list-ports-json", [str(cli_exe), "--list-ports", "--json"]),
+    ):
+        try:
+            cli_result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{name}-failed:{type(exc).__name__}")
+            continue
+        if cli_result.returncode != 0:
+            errors.append(f"{name}-exit-{cli_result.returncode}")
+            continue
+        if (
+            name == "cli-artifact-check"
+            and "CONSOLE-LAB ARTIFACT CHECK PASS" not in cli_result.stdout
+        ):
+            errors.append("cli-artifact-check-output")
+            continue
+        if (
+            name == "cli-self-test"
+            and "CONSOLE-LAB SELF-TEST PASS" not in cli_result.stdout
+        ):
+            errors.append("cli-self-test-output")
+            continue
+        if name == "cli-list-ports-json":
+            try:
+                payload = json.loads(cli_result.stdout)
+                if not isinstance(payload, dict) or payload.get("supported") is not True:
+                    errors.append("cli-enumeration-unsupported")
+                    continue
+            except ValueError:
+                errors.append("cli-list-ports-json-invalid")
+                continue
+        checks.append(name)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--report", required=True)
+    args = parser.parse_args()
+    package = Path(args.package).resolve()
+    gui_exe = package / "EventSwitchManager-ConsoleLab.exe"
+    cli_exe = package / "EventSwitchManager-ConsoleLab-CLI.exe"
+    checks: list[str] = []
+    errors: list[str] = []
+
+    _check_layout(package, gui_exe, cli_exe, checks, errors)
+    _check_manifest(package, checks, errors)
 
     if gui_exe.exists() and cli_exe.exists():
         try:
@@ -104,91 +267,9 @@ def main() -> int:
         except (OSError, ValueError, struct.error):
             errors.append("pe-subsystem-check-failed")
 
-    record_path = package / "EventSwitchManager-ConsoleLab-build-record.json"
-    if record_path.exists():
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-            if gui_exe.exists() and record.get("executable_sha256") == _sha256(gui_exe):
-                checks.append("gui-record-sha")
-            else:
-                errors.append("gui-record-sha-mismatch")
-            if cli_exe.exists() and record.get("cli_executable_sha256") == _sha256(cli_exe):
-                checks.append("cli-record-sha")
-            else:
-                errors.append("cli-record-sha-mismatch")
-            if record.get("delivery_layout") == "onedir-single-extraction":
-                checks.append("single-extraction-layout")
-            else:
-                errors.append("single-extraction-layout-missing")
-            if record.get("artifact_contains_build_zip") is False:
-                checks.append("no-build-zip-in-user-artifact")
-            else:
-                errors.append("build-zip-must-be-separate")
-        except ValueError:
-            errors.append("build-record-invalid")
-
-    gui_report = package.parent / "EventSwitchManager-ConsoleLab-gui-smoke.json"
-    if gui_exe.exists():
-        try:
-            result = subprocess.run(
-                [
-                    str(gui_exe), "--gui-smoke",
-                    "--gui-smoke-report", str(gui_report),
-                ],
-                capture_output=True, timeout=60, check=False,
-            )
-            if result.returncode != 0:
-                errors.append(f"gui-smoke-exit-{result.returncode}")
-            elif not gui_report.exists():
-                errors.append("gui-smoke-report-missing")
-            else:
-                payload = json.loads(gui_report.read_text(encoding="utf-8"))
-                if payload.get("status") == "passed" and payload.get("real_serial_opened") == "NO":
-                    checks.append("gui-smoke")
-                else:
-                    errors.append("gui-smoke-not-passed")
-        except (OSError, subprocess.SubprocessError, ValueError):
-            errors.append("gui-smoke-failed")
-        finally:
-            try:
-                gui_report.unlink()
-            except OSError:
-                pass
-
-    if cli_exe.exists():
-        for name, command in (
-            ("cli-artifact-check", [str(cli_exe), "--artifact-check"]),
-            ("cli-self-test", [str(cli_exe), "--self-test"]),
-            ("cli-list-ports-json", [str(cli_exe), "--list-ports", "--json"]),
-        ):
-            try:
-                result = subprocess.run(
-                    command, capture_output=True, text=True, timeout=45, check=False,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                errors.append(f"{name}-failed:{type(exc).__name__}")
-                continue
-            if result.returncode != 0:
-                errors.append(f"{name}-exit-{result.returncode}")
-                continue
-            if (
-                name == "cli-artifact-check"
-                and "CONSOLE-LAB ARTIFACT CHECK PASS" not in result.stdout
-            ):
-                errors.append("cli-artifact-check-output")
-            elif (
-                name == "cli-self-test"
-                and "CONSOLE-LAB SELF-TEST PASS" not in result.stdout
-            ):
-                errors.append("cli-self-test-output")
-            elif name == "cli-list-ports-json":
-                try:
-                    payload = json.loads(result.stdout)
-                    if payload.get("supported") is not True:
-                        errors.append("cli-enumeration-unsupported")
-                except ValueError:
-                    errors.append("cli-list-ports-json-invalid")
-            checks.append(name)
+    _check_build_record(package, gui_exe, cli_exe, checks, errors)
+    _run_gui_smoke(package, gui_exe, checks, errors)
+    _run_cli_checks(cli_exe, checks, errors)
 
     report = {
         "status": "passed" if not errors else "failed",

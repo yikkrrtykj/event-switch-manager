@@ -14,15 +14,18 @@ def redact_console_output(text: str, secrets: tuple[str, ...] = ()) -> str:
     The exact-value pass is deliberately independent of keyword heuristics so a
     test transcript containing a bare credential is still redacted.
     """
-    values = tuple(secret for secret in secrets if secret)
+    values = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+    secret_pattern = (
+        re.compile("|".join(re.escape(secret) for secret in values))
+        if values
+        else None
+    )
     lines: list[str] = []
     for line in text.splitlines():
         if _SECRET_LINE.search(line) or _SECRET_VALUE.search(line):
             lines.append("[REDACTED]")
             continue
-        redacted = line
-        for secret in values:
-            redacted = redacted.replace(secret, "[REDACTED]")
+        redacted = secret_pattern.sub("[REDACTED]", line) if secret_pattern else line
         lines.append(redacted)
     return "\n".join(lines).strip()
 

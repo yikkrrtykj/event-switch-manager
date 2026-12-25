@@ -12,7 +12,7 @@ from event_switch_manager.console.discovery import (
     SerialPortInfo,
     discover_serial_ports,
 )
-from event_switch_manager.console.lease import OS_EXCLUSIVITY_STATUS
+from event_switch_manager.console.lease import OS_EXCLUSIVITY_STATUS, normalize_endpoint
 from event_switch_manager.console.session import ConsoleSendOperation, SessionState
 from event_switch_manager.console.transport import (
     SerialParameters,
@@ -101,6 +101,7 @@ class AuthorizedSerialTransport:
         self._write_state_provider: object | None = None
         self._write_cancel_probe: Callable[[], bool] | None = None
         self._last_write_bytes = 0
+        self._current_timeout: float | None = None
 
     @property
     def authorization(self) -> LabAuthorization:
@@ -157,7 +158,7 @@ class AuthorizedSerialTransport:
         try:
             return bool(self._serial.in_waiting)
         except Exception as exc:
-            raise TransportError("lab-serial-status-failed") from exc
+            raise LabSerialError("lab-serial-status-failed", "status", exc) from exc
 
     def open(self) -> None:
         if self._is_open or self._serial is not None or self._cleanup_required:
@@ -168,15 +169,14 @@ class AuthorizedSerialTransport:
             raise LabSerialError("lab-serial-enumeration-failed", "enumerate", exc) from exc
         if not discovery.supported:
             raise LabSerialError("lab-serial-platform-unsupported", "enumerate")
-        endpoint = self._authorization.com_endpoint.casefold()
+        endpoint = normalize_endpoint(self._authorization.com_endpoint)
         matches = [
             port for port in discovery.ports
-            if port.port.casefold() == endpoint
+            if normalize_endpoint(port.port) == endpoint
         ]
         if len(matches) != 1:
             raise LabAuthorizationError("authorized COM endpoint is not uniquely enumerated")
         port = matches[0]
-        self._authorization.check_port(port)
         self._authorization.consume_for_open(port)
         self._port = port
         try:
@@ -184,26 +184,31 @@ class AuthorizedSerialTransport:
         except Exception as exc:
             raise LabSerialError("lab-serial-open-failed", "open", exc) from exc
         self._serial = serial_port
+        self._current_timeout = self._parameters.read_timeout_seconds
         self._is_open = True
         self._ever_opened = True
         self._authorization.bind_transport(self)
 
     def close(self) -> None:
         serial_port = self._serial
-        if serial_port is None:
+        try:
+            if serial_port is None:
+                self._is_open = False
+                self._cleanup_required = False
+                self._current_timeout = None
+                return
+            try:
+                serial_port.close()
+            except Exception as exc:
+                self._cleanup_required = True
+                self._is_open = True
+                raise LabSerialError("lab-serial-close-failed", "close", exc) from exc
+            self._serial = None
             self._is_open = False
             self._cleanup_required = False
-            return
-        try:
-            serial_port.close()
-        except Exception as exc:
-            self._cleanup_required = True
-            self._is_open = True
-            raise TransportError("lab-serial-close-failed") from exc
-        self._serial = None
-        self._is_open = False
-        self._cleanup_required = False
-        self._authorization.cancel()
+            self._current_timeout = None
+        finally:
+            self._authorization.cancel()
 
     def write(self, text: str) -> None:
         _ = text
@@ -252,14 +257,19 @@ class AuthorizedSerialTransport:
             cancel_probe = self._write_cancel_probe
             if callable(cancel_probe) and cancel_probe():
                 raise TransportError("lab-serial-write-cancelled")
-            if time.monotonic() >= deadline:
-                raise TransportError("lab-serial-write-timeout")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LabSerialError("lab-serial-write-timeout", "write")
             try:
+                self._serial.write_timeout = min(
+                    self._parameters.write_timeout_seconds,
+                    max(0.01, remaining),
+                )
                 count = self._serial.write(payload[sent:])
             except Exception as exc:
-                raise TransportError("lab-serial-write-failed") from exc
+                raise LabSerialError("lab-serial-write-failed", "write", exc) from exc
             if not isinstance(count, int) or count <= 0:
-                raise TransportError("lab-serial-partial-write")
+                raise LabSerialError("lab-serial-partial-write", "write")
             sent += count
             self._last_write_bytes = sent
         return sent
@@ -270,12 +280,14 @@ class AuthorizedSerialTransport:
         if not 0 < timeout <= 30:
             raise ValueError("read timeout must be in (0, 30] seconds")
         try:
-            self._serial.timeout = timeout
+            if self._current_timeout != timeout:
+                self._serial.timeout = timeout
+                self._current_timeout = timeout
             waiting = int(getattr(self._serial, "in_waiting", 0) or 0)
             count = min(self._max_read_bytes, max(1, waiting))
             data = self._serial.read(count)
         except Exception as exc:
-            raise TransportError("lab-serial-read-failed") from exc
+            raise LabSerialError("lab-serial-read-failed", "read", exc) from exc
         if not data:
             return ""
         return str(data.decode("ascii", errors="replace"))

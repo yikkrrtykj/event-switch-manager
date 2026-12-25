@@ -63,10 +63,28 @@ _LOG_REDACTIONS = (
     (re.compile(r"(?i)(location\s*[=:]\s*)[^\s,;]+"), r"\1<id>"),
     (re.compile(r"(?i)(serial\s*[=:]\s*)[^\s,;]+"), r"\1<id>"),
     (re.compile(r"(?i)(identity\s*=\s*)BTHENUM[^\s]+"), r"\1<bt-pnp>"),
+    (re.compile(r"(?i)(identity\s*=\s*ambiguous:)[^\s]+"), r"\1<id>"),
     (re.compile(r"(?i)(已配对设备名称\s*[:：]\s*).+"), r"\1<redacted>"),
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
     (re.compile(r"(?i)\b(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}\b"), "<mac>"),
+    (re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b"), "<mac>"),
 )
+
+_MAX_LOG_LINES = 2000
+
+
+def _default_output_dir() -> Path:
+    candidate = Path("console-lab-output")
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write-probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return candidate
+    except OSError:
+        fallback = Path.home() / "console-lab-output"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def redact_gui_log(text: str) -> str:
@@ -177,12 +195,18 @@ class ConsoleLabGui:
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker: threading.Thread | None = None
         self.refresh_worker: threading.Thread | None = None
+        self.cleanup_worker: threading.Thread | None = None
         self.passive_cancel: threading.Event | None = None
         self.passive_result: PassiveDiagnosticResult | None = None
         self.worker_result: int | None = None
         self.discovery: SerialDiscovery | None = None
+        self._port_by_iid: dict[str, SerialPortInfo] = {}
         self.last_output_dir: Path | None = None
         self._closing = False
+        self._closing_after_cleanup = False
+        self._in_ui_dialog = False
+        self._pending_waiters: list[threading.Event] = []
+        self._smoke_write_failed = False
         self.active_dialog: tk.Toplevel | None = None
         self.artifact_ok, artifact_text = _artifact_check()
         self.self_ok, self_text = _self_test()
@@ -252,7 +276,7 @@ class ConsoleLabGui:
             self.port_tree.heading(column, text=headings[column])
             self.port_tree.column(column, width=widths[column], anchor="w")
         self.port_tree.pack(fill="x", pady=6)
-        self.port_tree.bind("<<TreeviewSelect>>", lambda _event: self._update_auth_panel())
+        self.port_tree.bind("<<TreeviewSelect>>", lambda _event: self._on_port_selected())
 
         target_row = ttk.Frame(outer)
         target_row.pack(fill="x", pady=(8, 0))
@@ -279,6 +303,7 @@ class ConsoleLabGui:
         ).pack(side="left")
         ttk.Label(target_row, text="  授权时长(分钟):").pack(side="left", padx=(18, 0))
         self.ttl_var = tk.StringVar(value="20")
+        self.ttl_var.trace_add("write", lambda *_args: self._update_auth_panel())
         ttk.Spinbox(
             target_row, from_=1, to=30, textvariable=self.ttl_var, width=5,
         ).pack(side="left")
@@ -343,15 +368,32 @@ class ConsoleLabGui:
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
+    def _sync_action_buttons(self, *, blocked: bool | None = None) -> None:
+        busy = (
+            (self.worker is not None and self.worker.is_alive())
+            or (self.cleanup_worker is not None and self.cleanup_worker.is_alive())
+        )
+        if blocked is None:
+            blocked = cleanup_required()
+        if busy:
+            self.connect_button.configure(state="disabled")
+            self.passive_button.configure(state="disabled")
+            self.cleanup_button.configure(state="disabled")
+            return
+        if blocked:
+            self.connect_button.configure(state="disabled")
+            self.passive_button.configure(state="disabled")
+            self.cleanup_button.configure(state="normal")
+            return
+        self.cleanup_button.configure(state="disabled")
+        ready = self.artifact_ok and self.self_ok
+        self.connect_button.configure(state="normal" if ready else "disabled")
+        self.passive_button.configure(state="normal" if ready else "disabled")
+
     def _refresh_status(self) -> None:
         self.artifact_label.configure(text=self.artifact_text)
         self.self_label.configure(text=self.self_text)
-        blocked = cleanup_required()
-        if blocked:
-            self.connect_button.configure(state="disabled")
-            self.cleanup_button.configure(state="normal")
-        elif not self.artifact_ok or not self.self_ok:
-            self.connect_button.configure(state="disabled")
+        self._sync_action_buttons()
 
     # ---------- ports ----------
     def refresh_ports(self) -> None:
@@ -375,14 +417,19 @@ class ConsoleLabGui:
 
     def _apply_discovery(self, discovery: SerialDiscovery | None) -> None:
         self.refresh_worker = None
+        if self.worker is not None and self.worker.is_alive():
+            return
         if discovery is None:
             self.port_count_label.configure(text="枚举失败（未打开串口）")
             return
         self.discovery = discovery
+        self._port_by_iid = {}
         for item in self.port_tree.get_children():
             self.port_tree.delete(item)
-        for port in discovery.ports:
-            self.port_tree.insert("", "end", iid=port.port, values=(
+        for index, port in enumerate(discovery.ports):
+            iid = f"port-{index}"
+            self._port_by_iid[iid] = port
+            self.port_tree.insert("", "end", iid=iid, values=(
                 port.port,
                 port.transport_kind.value,
                 port.bluetooth_direction.value,
@@ -400,10 +447,21 @@ class ConsoleLabGui:
         if not selected or self.discovery is None:
             return None
         endpoint = selected[0]
+        mapped = self._port_by_iid.get(endpoint)
+        if mapped is not None:
+            return mapped
         return next(
             (port for port in self.discovery.ports if port.port == endpoint),
             None,
         )
+
+    def _on_port_selected(self) -> None:
+        port = self.selected_port()
+        if port is not None and port.transport_kind is PortTransportKind.BLUETOOTH_SPP:
+            self.bt_direction_var.set(port.bluetooth_direction.value)
+        else:
+            self.bt_direction_var.set("unknown")
+        self._update_auth_panel()
 
     def _update_auth_panel(self) -> None:
         port = self.selected_port()
@@ -413,8 +471,6 @@ class ConsoleLabGui:
             return
         target = get_target(self.target_var.get())
         direction = port.bluetooth_direction.value
-        if port.transport_kind is PortTransportKind.BLUETOOTH_SPP and direction != "unknown":
-            self.bt_direction_var.set(direction)
         warning = ""
         if port.transport_kind is PortTransportKind.BLUETOOTH_SPP:
             warning = (
@@ -442,22 +498,37 @@ class ConsoleLabGui:
         self.warning_label.configure(text=warning)
 
     # ---------- operator dialogs ----------
+    def _wake_pending_waiters(self) -> None:
+        waiters, self._pending_waiters = self._pending_waiters, []
+        for event in waiters:
+            event.set()
+
     def _run_on_ui(self, callback: Any, timeout_seconds: float) -> Any:
         if self._closing:
             return None
         done = threading.Event()
         result: dict[str, Any] = {}
+        self._pending_waiters.append(done)
 
         def wrapper() -> None:
             try:
-                result["value"] = callback()
+                if not self._closing:
+                    result["value"] = callback()
             except Exception:
                 result["value"] = None
             finally:
+                try:
+                    self._pending_waiters.remove(done)
+                except ValueError:
+                    pass
                 done.set()
 
         self.ui_queue.put(("ui", wrapper))
         if not done.wait(timeout_seconds):
+            try:
+                self._pending_waiters.remove(done)
+            except ValueError:
+                pass
             return None
         return result.get("value")
 
@@ -496,9 +567,8 @@ class ConsoleLabGui:
         return bool(self._run_on_ui(show, timeout_seconds + 2))
 
     def ask_credential(self, kind: AuthPromptKind) -> str:
-        self.connection_status_var.set("状态: 等待认证 / 凭据不保存")
-
         def show() -> str:
+            self.connection_status_var.set("状态: 等待认证 / 凭据不保存")
             result: dict[str, str] = {}
             dialog = tk.Toplevel(self.root)
             self.active_dialog = dialog
@@ -541,26 +611,28 @@ class ConsoleLabGui:
             self.active_dialog = None
             return result.get("value", "")
 
-        return str(self._run_on_ui(show, 120) or "")
+        return str(self._run_on_ui(show, 122.0) or "")
 
     # ---------- experiment ----------
-    def connect(self) -> None:
+    def _preflight_selected_port(
+        self,
+        *,
+        cleanup_message: str,
+    ) -> tuple[SerialPortInfo, Any, bool, str] | None:
         if self.worker is not None and self.worker.is_alive():
-            return
+            return None
+        if self.cleanup_worker is not None and self.cleanup_worker.is_alive():
+            return None
         if cleanup_required():
-            messagebox.showerror(
-                "ConsoleLab",
-                "上一会话 cleanup 未确认释放；请先“重试 Cleanup”，禁止新会话接管。",
-                parent=self.root,
-            )
-            return
+            messagebox.showerror("ConsoleLab", cleanup_message, parent=self.root)
+            return None
         if not self.artifact_ok or not self.self_ok:
             messagebox.showerror("ConsoleLab", "Artifact 或 self-test 未通过。", parent=self.root)
-            return
+            return None
         port = self.selected_port()
         if port is None:
             messagebox.showerror("ConsoleLab", "请先选择端口。", parent=self.root)
-            return
+            return None
         target = get_target(self.target_var.get())
         manual_bt = bool(self.manual_bt_var.get())
         operator_direction = self.bt_direction_var.get()
@@ -573,7 +645,16 @@ class ConsoleLabGui:
             )
         except GuiValidationError as exc:
             messagebox.showerror("ConsoleLab 安全门禁", str(exc), parent=self.root)
+            return None
+        return port, target, manual_bt, operator_direction
+
+    def connect(self) -> None:
+        checked = self._preflight_selected_port(
+            cleanup_message="上一会话 cleanup 未确认释放；请先“重试 Cleanup”，禁止新会话接管。",
+        )
+        if checked is None:
             return
+        port, target, manual_bt, operator_direction = checked
         try:
             ttl = float(self.ttl_var.get())
         except ValueError:
@@ -596,7 +677,7 @@ class ConsoleLabGui:
                 parent=self.root,
             ):
                 return
-        self.last_output_dir = Path("console-lab-output")
+        self.last_output_dir = _default_output_dir()
         args = argparse.Namespace(
             target=target.key,
             com=port.port,
@@ -614,6 +695,7 @@ class ConsoleLabGui:
         self.progress.configure(mode="indeterminate", value=0)
         self.progress.start(12)
         self.connect_button.configure(state="disabled")
+        self.passive_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
         self._append_log(f"\n=== 开始 {target.expected_pid} / {port.port} ===\n")
         callbacks = _GuiCallbacks(self)
@@ -632,37 +714,12 @@ class ConsoleLabGui:
         self.worker.start()
 
     def start_passive_diagnostics(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
+        checked = self._preflight_selected_port(
+            cleanup_message="上一会话 cleanup 未确认释放；禁止打开被动诊断。",
+        )
+        if checked is None:
             return
-        if cleanup_required():
-            messagebox.showerror(
-                "ConsoleLab",
-                "上一会话 cleanup 未确认释放；禁止打开被动诊断。",
-                parent=self.root,
-            )
-            return
-        if not self.artifact_ok or not self.self_ok:
-            messagebox.showerror(
-                "ConsoleLab", "Artifact 或 self-test 未通过。", parent=self.root,
-            )
-            return
-        port = self.selected_port()
-        if port is None:
-            messagebox.showerror("ConsoleLab", "请先选择端口。", parent=self.root)
-            return
-        target = get_target(self.target_var.get())
-        manual_bt = bool(self.manual_bt_var.get())
-        direction = self.bt_direction_var.get()
-        try:
-            validate_selection(
-                port,
-                non_production_confirmed=self.non_production_var.get(),
-                manual_bluetooth_binding=manual_bt,
-                operator_bluetooth_direction=direction,
-            )
-        except GuiValidationError as exc:
-            messagebox.showerror("ConsoleLab 安全门禁", str(exc), parent=self.root)
-            return
+        port, target, manual_bt, direction = checked
         if not messagebox.askyesno(
             "被动终端诊断",
             (
@@ -698,7 +755,7 @@ class ConsoleLabGui:
         self._append_log(
             "\n=== 被动终端诊断：receive-only，禁止任何应用层发送 ===\n",
         )
-        self.last_output_dir = Path("console-lab-output")
+        self.last_output_dir = _default_output_dir()
         args = argparse.Namespace(
             target=target.key,
             com=port.port,
@@ -783,22 +840,37 @@ class ConsoleLabGui:
         self.export_button.configure(
             state="normal" if result.zip_path is not None else "disabled",
         )
+        self._sync_action_buttons(
+            blocked=(result.cleanup_status != "RELEASED" or cleanup_required()),
+        )
         if result.cleanup_status != "RELEASED":
             self._closing = False
-            self.connect_button.configure(state="disabled")
-            self.passive_button.configure(state="disabled")
-            self.cleanup_button.configure(state="normal")
+            self._closing_after_cleanup = False
             messagebox.showwarning(
                 "ConsoleLab cleanup",
                 "被动诊断 cleanup 未确认；禁止打开新会话。",
                 parent=self.root,
             )
-        else:
-            self.connect_button.configure(
-                state="normal" if (self.artifact_ok and self.self_ok) else "disabled",
-            )
-            self.passive_button.configure(state="normal")
-        if self._closing:
+        elif self._closing:
+            self.root.after(50, self._destroy)
+
+    def _finish_passive_error(self, payload: Any) -> None:
+        safe_payload = redact_gui_log(str(payload))
+        self.worker = None
+        self.passive_cancel = None
+        self.progress.stop()
+        self.progress.configure(value=0)
+        self.cancel_button.configure(state="disabled")
+        blocked = cleanup_required()
+        self.connection_status_var.set(
+            "状态: CLEANUP_REQUIRED" if blocked else "状态: PASSIVE ERROR",
+        )
+        self._sync_action_buttons()
+        self._append_log(f"\n=== 被动诊断失败：{safe_payload} ===\n")
+        if blocked:
+            self._closing = False
+            self._closing_after_cleanup = False
+        elif self._closing:
             self.root.after(50, self._destroy)
 
     def cancel_experiment(self) -> None:
@@ -818,7 +890,7 @@ class ConsoleLabGui:
     def open_report_dir(self) -> None:
         directory = self.last_output_dir
         if directory is None or not directory.exists():
-            directory = Path("console-lab-output")
+            directory = _default_output_dir()
         if not directory.exists():
             messagebox.showinfo("ConsoleLab", "尚未生成报告目录。", parent=self.root)
             return
@@ -826,7 +898,7 @@ class ConsoleLabGui:
             opener = getattr(os, "startfile", None)
             if not callable(opener):
                 raise OSError("directory opener is unavailable")
-            opener(str(directory))
+            opener(str(directory.resolve()))
         except Exception as exc:
             messagebox.showerror(
                 "ConsoleLab",
@@ -837,39 +909,41 @@ class ConsoleLabGui:
     def _append_log(self, text: str) -> None:
         self.log_text.configure(state="normal")
         self.log_text.insert("end", text)
+        line_count = int(self.log_text.index("end-1c").split(".", 1)[0])
+        if line_count > _MAX_LOG_LINES:
+            excess = line_count - _MAX_LOG_LINES
+            self.log_text.delete("1.0", f"{excess + 1}.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
         status_var = getattr(self, "connection_status_var", None)
         if status_var is None:
             return
+        labels = {
+            "CONNECTING": "等待设备响应",
+            "AWAITING_RETURN": "设备提示按 Enter 开始 / 等待人工唤醒确认",
+            "AWAITING_PROMPT": "设备静默 / 等待人工唤醒确认",
+            "AWAITING_SYNC_CONFIRMATION": "历史终端输出 / 等待安全确认",
+            "AWAITING_AUTH_CONFIRMATION": "初始登录提示 / 等待人工确认",
+            "USER_EXEC": "已进入 User EXEC",
+            "PRIVILEGED_EXEC": "已进入 Privileged EXEC",
+            "READONLY_QUERIES": "开始只读查询",
+        }
+        latest_status: str | None = None
         for line in text.splitlines():
             marker = "DEVICE-STATE="
             if marker in line:
                 state = line.split(marker, 1)[1].split(None, 1)[0].strip()
-                labels = {
-                    "CONNECTING": "等待设备响应",
-                    "AWAITING_RETURN": "设备提示按 Enter 开始 / 等待人工唤醒确认",
-                    "AWAITING_PROMPT": "设备静默 / 等待人工唤醒确认",
-                    "AWAITING_SYNC_CONFIRMATION": "历史终端输出 / 等待安全确认",
-                    "AWAITING_AUTH_CONFIRMATION": "初始登录提示 / 等待人工确认",
-                    "USER_EXEC": "已进入 User EXEC",
-                    "PRIVILEGED_EXEC": "已进入 Privileged EXEC",
-                    "READONLY_QUERIES": "开始只读查询",
-                }
-                status_var.set(f"状态: {labels.get(state, state)}")
-                break
-            if "查询:" in line:
-                status_var.set(f"状态: {line.strip()}")
-                break
-            if "被动 attach" in line:
-                status_var.set("状态: 被动 ATTACH / 等待操作者")
-                break
-            if "开始 operator-assisted" in line:
-                status_var.set("状态: 只读查询中")
-                break
-            if "实验查询失败" in line:
-                status_var.set("状态: 查询失败 / 保留 primary failure")
-                break
+                latest_status = f"状态: {labels.get(state, state)}"
+            elif "查询:" in line:
+                latest_status = f"状态: {line.strip()}"
+            elif "被动 attach" in line:
+                latest_status = "状态: 被动 ATTACH / 等待操作者"
+            elif "开始 operator-assisted" in line:
+                latest_status = "状态: 只读查询中"
+            elif "实验查询失败" in line:
+                latest_status = "状态: 查询失败 / 保留 primary failure"
+        if latest_status is not None:
+            status_var.set(latest_status)
 
     def _append_info(self, text: str) -> None:
         self.info_text.configure(state="normal")
@@ -881,47 +955,31 @@ class ConsoleLabGui:
         try:
             while True:
                 kind, payload = self.output_queue.get_nowait()
-                if kind == "log":
-                    self._append_log(str(payload))
-                elif kind == "ports":
-                    self._apply_discovery(payload)
-                elif kind == "done":
-                    self._finish_worker(int(payload))
-                elif kind == "passive_done":
-                    self._finish_passive(payload)
-                elif kind == "passive_error":
-                    self.worker = None
-                    self.passive_cancel = None
-                    self.progress.stop()
-                    self.progress.configure(value=0)
-                    self.cancel_button.configure(state="disabled")
-                    if cleanup_required():
-                        self.connect_button.configure(state="disabled")
-                        self.passive_button.configure(state="disabled")
-                        self.cleanup_button.configure(state="normal")
-                    else:
-                        self.connect_button.configure(
-                            state="normal"
-                            if (self.artifact_ok and self.self_ok) else "disabled",
+                try:
+                    if kind == "log":
+                        self._append_log(str(payload))
+                    elif kind == "ports":
+                        self._apply_discovery(payload)
+                    elif kind == "done":
+                        self._finish_worker(int(payload))
+                    elif kind == "passive_done":
+                        self._finish_passive(payload)
+                    elif kind == "passive_error":
+                        self._finish_passive_error(payload)
+                    elif kind == "passive_chunk":
+                        length = 0
+                        if isinstance(payload, dict):
+                            length = int(payload.get("length", 0))
+                        self.connection_status_var.set(
+                            f"状态: PASSIVE RX chunk={length}b / bytes_written=0",
                         )
-                        self.passive_button.configure(state="normal")
-                    self._append_log(f"\n=== 被动诊断失败：{payload} ===\n")
-                elif kind == "passive_chunk":
-                    length = 0
-                    if isinstance(payload, dict):
-                        length = int(payload.get("length", 0))
-                    self.connection_status_var.set(
-                        f"状态: PASSIVE RX chunk={length}b / bytes_written=0",
-                    )
-                elif kind == "cleanup_result":
-                    self._finish_cleanup(bool(payload))
-        except queue.Empty:
-            pass
-        try:
-            while True:
-                kind, callback = self.ui_queue.get_nowait()
-                if kind == "ui" and callable(callback):
-                    callback()
+                    elif kind == "cleanup_result":
+                        self._finish_cleanup(bool(payload))
+                except Exception as exc:
+                    try:
+                        self._append_log(f"\nGUI queue item error: {type(exc).__name__}\n")
+                    except tk.TclError:
+                        pass
         except queue.Empty:
             pass
         try:
@@ -929,24 +987,35 @@ class ConsoleLabGui:
                 self.root.after(100, self._poll_output)
         except tk.TclError:
             return
+        if self._in_ui_dialog:
+            return
+        try:
+            kind, callback = self.ui_queue.get_nowait()
+        except queue.Empty:
+            return
+        if kind == "ui" and callable(callback):
+            self._in_ui_dialog = True
+            try:
+                callback()
+            finally:
+                self._in_ui_dialog = False
 
     def _finish_worker(self, code: int) -> None:
         self.worker_result = code
         self.worker = None
         self.progress.stop()
+        self.progress.configure(value=0)
         self.cancel_button.configure(state="disabled")
         self._append_log(f"\n=== 实验结束 exit={code} ===\n")
         blocked = code == EXIT_CLEANUP or cleanup_required()
-        self.progress.stop()
-        self.progress.configure(value=0)
         self.connection_status_var.set(
             "状态: CLEANUP_REQUIRED" if blocked else f"状态: EXIT_{code}",
         )
         if blocked:
             self._append_log("=== cleanup 未确认：CLEANUP_REQUIRED，未声明端口已释放 ===\n")
             self._closing = False
-            self.connect_button.configure(state="disabled")
-            self.cleanup_button.configure(state="normal")
+            self._closing_after_cleanup = False
+            self._sync_action_buttons(blocked=blocked)
             try:
                 messagebox.showwarning(
                     "ConsoleLab cleanup",
@@ -955,19 +1024,19 @@ class ConsoleLabGui:
                 )
             except tk.TclError:
                 pass
-        self._load_completed_report(last_report_path())
+        self._load_completed_report(last_report_path(), preserve_status=blocked)
         reset_active_experiment_cancel()
         if self._closing:
             self.root.after(50, self._destroy)
             return
-        if not blocked:
-            self.connect_button.configure(
-                state="normal" if (self.artifact_ok and self.self_ok) else "disabled",
-            )
+        self._sync_action_buttons(blocked=blocked)
 
-    def retry_cleanup(self) -> None:
+    def retry_cleanup(self, *, close_on_success: bool = False) -> None:
         if self.worker is not None and self.worker.is_alive():
             return
+        if self.cleanup_worker is not None and self.cleanup_worker.is_alive():
+            return
+        self._closing_after_cleanup = close_on_success
         self.cleanup_button.configure(state="disabled")
         self._append_log("\n=== 重试 Cleanup（不打开新串口） ===\n")
 
@@ -975,18 +1044,21 @@ class ConsoleLabGui:
             ok = retry_console_cleanup()
             self.output_queue.put(("cleanup_result", ok))
 
-        threading.Thread(
+        self.cleanup_worker = threading.Thread(
             target=worker, name="console-lab-cleanup-retry", daemon=True,
-        ).start()
+        )
+        self.cleanup_worker.start()
 
     def _finish_cleanup(self, ok: bool) -> None:
+        self.cleanup_worker = None
+        close_after = self._closing_after_cleanup
+        self._closing_after_cleanup = False
+        self._sync_action_buttons(blocked=not ok)
         if ok:
             self._append_log("=== Cleanup 已确认释放；此前会话不可恢复 ===\n")
-            self.connect_button.configure(
-                state="normal" if (self.artifact_ok and self.self_ok) else "disabled",
-            )
-            self.passive_button.configure(state="normal")
-            self.cleanup_button.configure(state="disabled")
+            if close_after:
+                self.root.after(50, self._destroy)
+                return
             try:
                 messagebox.showinfo(
                     "ConsoleLab cleanup",
@@ -997,8 +1069,6 @@ class ConsoleLabGui:
                 pass
             return
         self._append_log("=== Cleanup 仍失败；保持 CLEANUP_REQUIRED ===\n")
-        self.connect_button.configure(state="disabled")
-        self.cleanup_button.configure(state="normal")
         try:
             messagebox.showwarning(
                 "ConsoleLab cleanup",
@@ -1008,7 +1078,12 @@ class ConsoleLabGui:
         except tk.TclError:
             pass
 
-    def _load_completed_report(self, report_path: Path | None) -> None:
+    def _load_completed_report(
+        self,
+        report_path: Path | None,
+        *,
+        preserve_status: bool = False,
+    ) -> None:
         if report_path is None:
             self._append_info("本次实验未生成报告（可能在打开串口前取消或失败）。")
             return
@@ -1050,10 +1125,11 @@ class ConsoleLabGui:
             f"Cleanup: {outcome.get('cleanup_status')}",
             f"Hardware verdict: {outcome.get('hardware_verdict')}",
         ]
-        self.connection_status_var.set(
-            f"状态: {outcome.get('connection_status')} / "
-            f"{outcome.get('experiment_verdict')}",
-        )
+        if not preserve_status:
+            self.connection_status_var.set(
+                f"状态: {outcome.get('connection_status')} / "
+                f"{outcome.get('experiment_verdict')}",
+            )
         self._append_info("\n".join(lines))
 
     def smoke_close(self, report_path: Path | None = None) -> None:
@@ -1072,10 +1148,12 @@ class ConsoleLabGui:
                     encoding="utf-8",
                 )
             except OSError:
+                self._smoke_write_failed = True
                 payload["status"] = "failed"
         self.root.destroy()
 
     def _destroy(self) -> None:
+        self._wake_pending_waiters()
         try:
             self.root.destroy()
         except tk.TclError:
@@ -1101,8 +1179,10 @@ class ConsoleLabGui:
                 return
             self._closing = True
             self.connect_button.configure(state="disabled")
+            self.passive_button.configure(state="disabled")
             self.cancel_button.configure(state="disabled")
             self._append_log("\n=== 关闭窗口：发送取消请求并等待 cleanup ===\n")
+            self._wake_pending_waiters()
             self._close_active_dialog()
             if self.passive_cancel is not None:
                 self.passive_cancel.set()
@@ -1110,19 +1190,14 @@ class ConsoleLabGui:
             self.progress.start(12)
             return
         if cleanup_required():
+            if self.cleanup_worker is not None and self.cleanup_worker.is_alive():
+                return
             if messagebox.askyesno(
                 "ConsoleLab cleanup",
-                "上一会话 cleanup 未确认释放。现在重试 Cleanup？",
+                "上一会话 cleanup 未确认释放。现在异步重试 Cleanup？",
                 parent=self.root,
             ):
-                if retry_console_cleanup():
-                    self._destroy()
-                else:
-                    messagebox.showwarning(
-                        "ConsoleLab cleanup",
-                        "Cleanup 仍失败；端口未确认释放，窗口保持打开。",
-                        parent=self.root,
-                    )
+                self.retry_cleanup(close_on_success=True)
             else:
                 messagebox.showwarning(
                     "ConsoleLab cleanup",
@@ -1137,7 +1212,15 @@ def _ensure_windowed_streams() -> None:
     """Windowed PyInstaller has no stdin/stdout/stderr; never let those break."""
     for name in ("stdin", "stdout", "stderr"):
         if getattr(sys, name) is None:
-            setattr(sys, name, open(os.devnull, "r+" if name == "stdin" else "w"))
+            setattr(
+                sys,
+                name,
+                open(
+                    os.devnull,
+                    "r+" if name == "stdin" else "w",
+                    encoding="utf-8",
+                ),
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1169,7 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             root.after(100, lambda: app.smoke_close(report_path))
     root.mainloop()
-    if smoke and not (app.artifact_ok and app.self_ok):
+    if smoke and (not (app.artifact_ok and app.self_ok) or app._smoke_write_failed):
         return 6
     return EXIT_OK
 

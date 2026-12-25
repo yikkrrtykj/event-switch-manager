@@ -212,8 +212,8 @@ C1000 不执行 show license 或 native Stack 查询。
 任意未审核命令、generic CLI、configure terminal、terminal length、copy、write、
 erase、reload、delete、format、show running-config、show startup-config 都禁止。
 
-5. 时间预算（R87）
-------------------
+5.1 时间预算（R87）
+-------------------
 - 初始 passive prompt：10 秒（避免把静默误认为已登录）。
 - 认证/Enable：30 秒总预算（不是每个 prompt 单独 30 秒）。
 - 普通/大页查询 IO：60 秒；分页仍受 parser 页数和累计字节上限。

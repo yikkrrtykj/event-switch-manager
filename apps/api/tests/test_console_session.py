@@ -1102,3 +1102,173 @@ def test_query_output_redacts_exact_credential_values() -> None:
         session.close()
     assert "synthetic-password" not in output
     assert "[REDACTED]" in output
+
+
+def test_explicit_credentials_reject_control_chars() -> None:
+    transport = _ScriptedTransport("R1>\n", {})
+    session = ConsoleSession(
+        transport, lease_manager=ConsoleLeaseManager(), timeout=1.0,
+    )
+    with pytest.raises(SessionError):
+        session.open(ConsoleCredentials("user\r", "pass", None))
+    assert session.state is SessionState.DISCONNECTED
+
+
+def test_enable_accepts_enable_password_prompt_and_respects_empty_explicit_password() -> None:
+    transport = _ScriptedTransport(
+        "R1>\n",
+        {
+            "enable": "enable\nEnable Password: ",
+            "en-secret": "en-secret\nR1#\n",
+        },
+    )
+    session = ConsoleSession(
+        transport, lease_manager=ConsoleLeaseManager(), timeout=1.0,
+    )
+    session.open(ConsoleCredentials("u", "p", "en-secret"))
+    try:
+        assert session.state is SessionState.PRIVILEGED_EXEC
+    finally:
+        session.close()
+
+    from event_switch_manager.console.parser import AuthPromptKind
+
+    calls: list[AuthPromptKind] = []
+
+    def _provider(kind: AuthPromptKind) -> str:
+        calls.append(kind)
+        return "fallback"
+
+    empty_transport = _ScriptedTransport(
+        "R1>\n",
+        {"enable": "enable\nEnable Password: "},
+    )
+    empty_session = ConsoleSession(
+        empty_transport,
+        lease_manager=ConsoleLeaseManager(),
+        credential_provider=_provider,
+        timeout=1.0,
+    )
+    with pytest.raises(SessionError):
+        empty_session.open(ConsoleCredentials("u", "p", ""))
+    assert calls == []
+
+
+def test_complete_attach_stops_before_third_username_send() -> None:
+    class _RetryAuthTransport(_ScriptedTransport):
+        def write(self, text: str) -> None:
+            self.writes.append(text)
+            if self.writes.count("admin\r") >= 1 and len(self.writes) % 2 == 1:
+                self._queue.append("Password: ")
+            else:
+                self._queue.append("Username: ")
+
+    transport = _RetryAuthTransport("Username: ", {})
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        timeout=1.0,
+        auth_timeout=2.0,
+    )
+    with pytest.raises(AuthenticationError):
+        session.open(ConsoleCredentials("admin", "wrong", None))
+    assert transport.writes.count("admin\r") == 2
+
+
+def test_query_clears_prior_command_error_and_maps_disconnected() -> None:
+    from event_switch_manager.console.models import QueryStatus
+    from event_switch_manager.console.transport import TransportDisconnected
+
+    transport = _ScriptedTransport(
+        "R1#\n",
+        {
+            "show version": "show version\n% Invalid input detected\nR1#\n",
+            "show inventory": 'show inventory\nNAME: "1"\nR1#\n',
+        },
+    )
+    session = ConsoleSession(
+        transport, lease_manager=ConsoleLeaseManager(), timeout=1.0,
+    )
+    session.open(None)
+    try:
+        with pytest.raises(DeviceCommandError):
+            session.query_result(ConsoleQuery.VERSION)
+        assert session.last_failure is not None
+        assert session.last_failure["code"] == "device-command-error"
+        ok = session.query_result(ConsoleQuery.INVENTORY)
+        assert ok.status is QueryStatus.OK
+        assert session.last_failure is None
+    finally:
+        session.close()
+
+    class _DisconnectTransport(_ScriptedTransport):
+        def read_chunk(self, timeout: float) -> str:
+            if "show version\r" in self.writes:
+                raise TransportDisconnected("link lost")
+            return super().read_chunk(timeout)
+
+    disc = _DisconnectTransport("R1#\n", {})
+    disc_session = ConsoleSession(disc, lease_manager=ConsoleLeaseManager(), timeout=1.0)
+    disc_session.open(None)
+    try:
+        with pytest.raises(SessionError):
+            disc_session.query_result(ConsoleQuery.VERSION)
+        assert disc_session.last_results[-1].status is QueryStatus.DISCONNECTED
+    finally:
+        disc_session.close()
+
+
+def test_send_invokes_lab_gate_authorize_send_without_write_authorized() -> None:
+    class _TrackingGate(_SimulatorLabGate):
+        def __init__(self) -> None:
+            self.sent: list[tuple[object, str, object]] = []
+
+        def authorize_send(
+            self,
+            operation: object,
+            text: str,
+            query: object = None,
+        ) -> None:
+            self.sent.append((operation, text, query))
+
+    gate = _TrackingGate()
+    transport = _ScriptedTransport(
+        "R1#\n",
+        {"show version": "show version\nCisco IOS\nR1#\n"},
+    )
+    session = ConsoleSession(
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        lab_gate=gate,
+        timeout=1.0,
+    )
+    session.open(None)
+    try:
+        session.query_result(ConsoleQuery.VERSION)
+        assert any(text == "show version\r" for _, text, _ in gate.sent)
+    finally:
+        session.close()
+
+
+def test_raw_byte_cap_aborts_ansi_padded_flood() -> None:
+    class _FloodTransport(_ScriptedTransport):
+        def read_chunk(self, timeout: float) -> str:
+            if "show version\r" in self.writes:
+                return "\x1b[31m" * 200
+            return super().read_chunk(timeout)
+
+    session = ConsoleSession(
+        _FloodTransport("R1#\n", {}),
+        lease_manager=ConsoleLeaseManager(),
+        timeout=1.0,
+        max_response_bytes=128,
+        max_total_response_bytes=128,
+    )
+    session.open(None)
+    try:
+        with pytest.raises(ConsoleTimeout):
+            session.query_result(ConsoleQuery.VERSION)
+        assert session.last_failure is not None
+        assert session.last_failure["code"] == "ConsoleOutputLimit"
+    finally:
+        session.close()

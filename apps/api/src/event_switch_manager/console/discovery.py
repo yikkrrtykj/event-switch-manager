@@ -17,7 +17,10 @@ from typing import Any
 
 from ..planning.types import Record
 
-_PORT_LABEL = re.compile(r"^(COM\d+|/dev/tty[A-Za-z0-9._-]+)$")
+_PORT_LABEL = re.compile(
+    r"^(?:(?:\\\\\.\\)?COM\d+|/dev/tty[A-Za-z0-9._-]+)$",
+    re.IGNORECASE,
+)
 
 
 class SerialPlatformStatus(StrEnum):
@@ -76,12 +79,7 @@ class SerialPortInfo(Record):
         return bool(
             self.transport_kind is PortTransportKind.BLUETOOTH_SPP
             and self.pnp_instance_identity
-            and self.bluetooth_direction
-            in {
-                BluetoothDirection.INCOMING,
-                BluetoothDirection.OUTGOING,
-                BluetoothDirection.UNKNOWN,
-            }
+            and not self.duplicate_identity
         )
 
 
@@ -129,11 +127,15 @@ def _short_hash(value: str) -> str:
     return hashlib.sha256(value.casefold().encode("utf-8")).hexdigest()[:24]
 
 
-def _bluetooth_direction(hardware_id: str | None) -> BluetoothDirection:
+def _bluetooth_direction(
+    hardware_id: str | None,
+    remote: str | None = None,
+) -> BluetoothDirection:
     if not hardware_id:
         return BluetoothDirection.UNKNOWN
     upper = hardware_id.upper()
-    remote = _bluetooth_remote_identity(hardware_id)
+    if remote is None:
+        remote = _bluetooth_remote_identity(hardware_id)
     if "_LOCALMFG&0000" in upper:
         return BluetoothDirection.INCOMING
     if remote is None:
@@ -162,8 +164,8 @@ def _bluetooth_info(
     )
     if not looks_bluetooth:
         return PortTransportKind.UNKNOWN, BluetoothDirection.UNKNOWN, None, None, None
-    direction = _bluetooth_direction(hardware_id)
     remote = _bluetooth_remote_identity(hardware_id)
+    direction = _bluetooth_direction(hardware_id, remote)
     if remote == "000000000000":
         remote = None
     pnp = hardware_id.casefold() if hardware_id else None
@@ -287,19 +289,22 @@ def discover_serial_ports(
             remote_bluetooth_identity=remote,
         ))
 
-    counts = Counter(port.adapter_identity for port in ports)
-    duplicate_ids = tuple(sorted(identity for identity, count in counts.items() if count > 1))
-    duplicate_set = set(duplicate_ids)
+    folded_counts = Counter(item.adapter_identity.casefold() for item in ports)
+    first_original: dict[str, str] = {}
+    for item in ports:
+        first_original.setdefault(item.adapter_identity.casefold(), item.adapter_identity)
+    duplicate_set = {identity for identity, count in folded_counts.items() if count > 1}
+    duplicate_ids = tuple(sorted(first_original[identity] for identity in duplicate_set))
     return SerialDiscovery(
         platform=platform,
         status=SerialPlatformStatus.SUPPORTED,
         supported=True,
         ports=tuple(
             port.model_copy(update={
-                "duplicate_identity": port.adapter_identity in duplicate_set,
+                "duplicate_identity": port.adapter_identity.casefold() in duplicate_set,
                 "identity_quality": (
                     IdentityQuality.AMBIGUOUS
-                    if port.adapter_identity in duplicate_set
+                    if port.adapter_identity.casefold() in duplicate_set
                     else port.identity_quality
                 ),
             })

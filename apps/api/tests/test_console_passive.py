@@ -372,3 +372,133 @@ def test_passive_export_is_bounded_and_checksummed(
         checksums = archive.read("SHA256SUMS.passive").decode("utf-8")
         assert "passive-report.json" in checksums
         assert "passive-events.jsonl" in checksums
+
+
+def test_passive_unsafe_state_reports_status_failure_and_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunk = "R1(config)#\r\n"
+    serial = PassiveSerial([chunk])
+    monkeypatch.setattr(
+        LabBuildMetadata, "load", classmethod(lambda _cls: _metadata()),
+    )
+    result = run_passive_diagnostics(
+        _args(tmp_path, duration=0.4),
+        discovery_factory=_discovery,
+        serial_factory=lambda _port, _params: serial,
+    )
+    assert result.status == "UNSAFE_STATE"
+    assert result.primary_failure is not None
+    assert result.primary_failure["stage"] == "terminal"
+    assert result.primary_failure["code"] == "configuration-mode"
+    payload = json.loads(result.report_path.read_text(encoding="utf-8"))
+    assert payload["terminal"]["rx_total_bytes"] == len(chunk.encode("utf-8"))
+
+
+def test_passive_preset_cancel_reports_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    cancel = threading.Event()
+    cancel.set()
+    serial = PassiveSerial([])
+    monkeypatch.setattr(
+        LabBuildMetadata, "load", classmethod(lambda _cls: _metadata()),
+    )
+    result = run_passive_diagnostics(
+        _args(tmp_path, duration=0.4),
+        cancel_event=cancel,
+        discovery_factory=_discovery,
+        serial_factory=lambda _port, _params: serial,
+    )
+    assert result.status == "CANCELLED"
+    assert serial.writes == []
+
+
+def test_passive_line_redactor_strips_ansi_and_redacts_hardware_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from event_switch_manager.lab_runner.passive import PassiveCallbacks, _LineRedactor
+
+    redactor = _LineRedactor(("HWID-SECRET-99",))
+    emitted = redactor.feed("HWID-\x1b[31mSECRET-99\r\n")
+    assert "HWID" not in emitted or "SECRET-99" not in emitted
+    assert "SECRET-99" not in emitted
+
+    port = SerialPortInfo(
+        port="COM3",
+        description="USB Serial",
+        hardware_id="USB\\VID_0403&PID_6001\\HWID-XYZ",
+        adapter_identity="usb:0403:6001:TEST",
+        identity_quality=IdentityQuality.STABLE,
+    )
+    seen: list[str] = []
+    serial = PassiveSerial(["USB\\VID_0403&PID_6001\\HWID-XYZ\r\n"])
+    monkeypatch.setattr(
+        LabBuildMetadata, "load", classmethod(lambda _cls: _metadata()),
+    )
+    run_passive_diagnostics(
+        _args(tmp_path, duration=0.2),
+        callbacks=PassiveCallbacks(on_event=seen.append),
+        discovery_factory=lambda: _discovery(port),
+        serial_factory=lambda _port, _params: serial,
+    )
+    assert "HWID-XYZ" not in "\n".join(seen)
+
+
+def test_passive_after_preview_captures_next_chunk_without_double_encoding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serial = PassiveSerial(["R1#\r\n", "ok\r\n"])
+    monkeypatch.setattr(
+        LabBuildMetadata, "load", classmethod(lambda _cls: _metadata()),
+    )
+    result = run_passive_diagnostics(
+        _args(tmp_path, duration=0.3),
+        discovery_factory=_discovery,
+        serial_factory=lambda _port, _params: serial,
+    )
+    prompt_event = next(item for item in result.events if item["kind"] == "prompt")
+    assert prompt_event["after_preview"] == "xx<CR><LF>"
+    assert "<" + "CR>" in prompt_event["after_preview"]
+
+
+def test_passive_preview_budget_is_strictly_clamped() -> None:
+    from event_switch_manager.lab_runner.passive import (
+        MAX_PASSIVE_PREVIEW_TOTAL,
+        _clamp_preview_budget,
+    )
+
+    chunks = [{"preview": "x" * 240} for _ in range(60)]
+    events: list[dict[str, object]] = []
+    _clamp_preview_budget(chunks, events)
+    kept = [
+        str(item["preview"]) for item in chunks
+        if item["preview"] != "<preview-budget-exhausted>"
+    ]
+    assert sum(len(item) for item in kept) <= MAX_PASSIVE_PREVIEW_TOTAL
+
+
+def test_passive_parser_buffer_limit_sets_bounded_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from event_switch_manager.lab_runner.passive import MAX_PASSIVE_BYTES
+
+    serial = PassiveSerial(["a" * (MAX_PASSIVE_BYTES + 16)])
+    monkeypatch.setattr(
+        LabBuildMetadata, "load", classmethod(lambda _cls: _metadata()),
+    )
+    result = run_passive_diagnostics(
+        _args(tmp_path, duration=0.3),
+        discovery_factory=_discovery,
+        serial_factory=lambda _port, _params: serial,
+    )
+    assert result.status == "BOUNDED_LIMIT"
+    assert result.primary_failure is not None
+    assert result.primary_failure["code"] == "buffer-limit"

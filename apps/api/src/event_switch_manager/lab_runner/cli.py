@@ -7,10 +7,12 @@ import getpass
 import hashlib
 import json
 import queue
+import re
 import sys
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -20,6 +22,7 @@ from event_switch_manager.console.discovery import (
     SerialPortInfo,
     discover_serial_ports,
 )
+from event_switch_manager.console.lease import normalize_endpoint
 from event_switch_manager.console.models import (
     ConsoleEvidence,
     LabProvenance,
@@ -30,10 +33,12 @@ from event_switch_manager.console.models import (
 )
 from event_switch_manager.console.observation import CiscoObservationAdapter, IdentityConflict
 from event_switch_manager.console.parser import AuthPromptKind
+from event_switch_manager.console.redaction import redact_console_output
 from event_switch_manager.console.session import (
     ConsoleOperatorAbort,
     ConsoleSession,
     ConsoleTimeout,
+    DiscoveryCancelled,
     SessionCleanupError,
     SessionError,
     SessionState,
@@ -77,28 +82,42 @@ _RETAINED_CLEANUP_SESSION: ConsoleSession | None = None
 _PENDING_CANCEL = threading.Event()
 _LAST_REPORT_PATH: Path | None = None
 
+_REDACTION_PATTERNS = (
+    (re.compile(r"(?im)(Processor board ID\s+)(\S+)"), r"\1<id>"),
+    (re.compile(r"(?im)(System serial number\s*:\s*)(\S+)"), r"\1<id>"),
+    (re.compile(r"(?im)(Motherboard serial number\s*:\s*)(\S+)"), r"\1<id>"),
+    (re.compile(r"(?im)(\bSN:\s*)(\S+)"), r"\1<id>"),
+    (re.compile(r"(?i)\b(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}\b"), "<mac>"),
+    (re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b"), "<mac>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
+    (re.compile(r"(?im)^(\s*(?:VLAN|vlan)\s+)(\d+)\b"), r"\1<vlan>"),
+    (re.compile(r"(?m)^([A-Za-z0-9_.-]+)([>#])$"), r"<host>\2"),
+)
+
 
 def last_report_path() -> Path | None:
     return _LAST_REPORT_PATH
 
 
 def cleanup_required() -> bool:
-    return (
-        _RETAINED_CLEANUP_SESSION is not None
-        or passive_cleanup_required()
-    )
+    with _ACTIVE_LOCK:
+        retained = _RETAINED_CLEANUP_SESSION is not None
+    return retained or passive_cleanup_required()
 
 
 def retry_cleanup() -> bool:
     """Retry retained normal/passive cleanup; never opens a new session."""
     global _RETAINED_CLEANUP_SESSION
-    session = _RETAINED_CLEANUP_SESSION
+    with _ACTIVE_LOCK:
+        session = _RETAINED_CLEANUP_SESSION
     if session is not None:
         try:
             session.close()
-        except SessionCleanupError:
+        except Exception:
             return False
-        _RETAINED_CLEANUP_SESSION = None
+        with _ACTIVE_LOCK:
+            if _RETAINED_CLEANUP_SESSION is session:
+                _RETAINED_CLEANUP_SESSION = None
     if passive_cleanup_required():
         return retry_passive_cleanup()
     return True
@@ -220,9 +239,10 @@ def _select_port(
 ) -> SerialPortInfo:
     if not discovery.supported:
         raise LabAuthorizationError("当前平台不支持 Windows COM 枚举")
+    target_endpoint = normalize_endpoint(requested) if requested is not None else None
     matches = [
         item for item in discovery.ports
-        if requested is not None and item.port.casefold() == requested.casefold()
+        if target_endpoint is not None and normalize_endpoint(item.port) == target_endpoint
     ]
     if requested is None:
         stable = [
@@ -288,7 +308,12 @@ def _read_prompt(prompt: str, *, timeout_seconds: float, secret: bool) -> str | 
         return None
 
 
-def _confirm(prompt: str, *, timeout_seconds: float = 120.0) -> bool:
+def _confirm(
+    prompt: str,
+    *,
+    timeout_seconds: float = 120.0,
+    require_yes: bool = False,
+) -> bool:
     callbacks = _ui_callbacks()
     if callbacks is not None:
         try:
@@ -298,7 +323,10 @@ def _confirm(prompt: str, *, timeout_seconds: float = 120.0) -> bool:
     answer = _read_prompt(prompt, timeout_seconds=timeout_seconds, secret=False)
     if answer is None:
         return False
-    return answer.strip() == "YES" or answer.strip().casefold() == "y"
+    cleaned = answer.strip()
+    if require_yes:
+        return cleaned == "YES"
+    return cleaned == "YES" or cleaned.casefold() == "y"
 
 
 def _lab_credential(kind: AuthPromptKind) -> str:
@@ -345,6 +373,7 @@ class _OperatorGate:
         self.authorization.authorize_open(transport)
 
     def authorize_query(self, query: ConsoleQuery) -> None:
+        _check_cancel()
         self.authorization.authorize_query(query)
         self.authorization.check_active()
         started = time.monotonic()
@@ -376,21 +405,9 @@ class _OperatorGate:
 def _redacted_output(output: str) -> str:
     # Never include a complete raw transcript in the report.  The interactive
     # display is deliberately line-limited and redacts identity-like values.
-    from event_switch_manager.console.redaction import redact_console_output
-
     text = redact_console_output(output)
-    patterns = (
-        (r"(?im)(Processor board ID\s+)(\S+)", r"\1<id>"),
-        (r"(?im)(\bSN:\s*)(\S+)", r"\1<id>"),
-        (r"(?i)\b(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}\b", "<mac>"),
-        (r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>"),
-        (r"(?im)^(\s*(?:VLAN|vlan)\s+)(\d+)\b", r"\1<vlan>"),
-        (r"(?m)^([A-Za-z0-9_-]+)([>#])$", r"<host>\2"),
-    )
-    import re
-
-    for pattern, replacement in patterns:
-        text = re.sub(pattern, replacement, text)
+    for pattern, replacement in _REDACTION_PATTERNS:
+        text = pattern.sub(replacement, text)
     lines = [line for line in text.splitlines() if line.strip()]
     excerpt = "\n".join(lines[:20])
     if len(lines) > 20:
@@ -526,16 +543,28 @@ def run_experiment(
         _PENDING_CANCEL.clear()
 
 
-def _run_experiment(args: argparse.Namespace) -> int:
-    global _ACTIVE_SESSION, _LAST_REPORT_PATH, _RETAINED_CLEANUP_SESSION
-    _LAST_REPORT_PATH = None
-    if cleanup_required():
-        print(
-            "拒绝新会话：上一次 normal/passive cleanup 未确认释放；"
-            "请先重试 cleanup。",
-            file=sys.stderr,
-        )
-        return EXIT_CLEANUP
+@dataclass(frozen=True, slots=True)
+class _PreparedExperiment:
+    target: LabTarget
+    discovery: SerialDiscovery
+    port: SerialPortInfo
+    is_bluetooth: bool
+    binding_direction: str | None
+    enumerated_direction: str | None
+    ttl_seconds: float
+    build: LabBuildMetadata
+
+
+@dataclass(slots=True)
+class _AttachProgress:
+    phase: str = "startup"
+    wake_sent: bool = False
+    wake_confirmed: bool = False
+    startup_readiness: bool = False
+    sync_candidate: bool = False
+
+
+def _prepare_experiment_port(args: argparse.Namespace) -> _PreparedExperiment | int:
     _check_cancel()
     if not args.target or not args.com:
         print("实验需要 --target 和明确选择的 --com；不会自动扫描并连接其他端口。", file=sys.stderr)
@@ -567,6 +596,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         return EXIT_DISCOVERY
     is_bluetooth = port.transport_kind is PortTransportKind.BLUETOOTH_SPP
     binding_direction: str | None = None
+    enumerated_direction: str | None = None
     if is_bluetooth:
         if not manual_bluetooth_binding:
             print("拒绝连接：Bluetooth SPP 必须人工绑定。", file=sys.stderr)
@@ -585,6 +615,9 @@ def _run_experiment(args: argparse.Namespace) -> int:
             if requested_direction != "unknown"
             else actual_direction
         )
+        if binding_direction not in {"incoming", "outgoing"}:
+            print("拒绝连接：Bluetooth 绑定方向必须明确为 incoming 或 outgoing。", file=sys.stderr)
+            return EXIT_DISCOVERY
         enumerated_direction = actual_direction
         print(
             "\nBluetooth SPP 人工绑定："
@@ -599,6 +632,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         if not _confirm(
             "确认这是正确的蓝牙设备与端口（不是别的 Bluetooth 串口）；"
             "输入 YES 继续: ",
+            require_yes=True,
         ):
             print("操作者未确认 Bluetooth 绑定，未打开串口。", file=sys.stderr)
             return EXIT_AUTHORIZATION
@@ -615,6 +649,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
     _check_cancel()
     if not _confirm(
         "确认该设备无生产业务、无关键链路，并允许本次受控只读实验。输入 YES 继续: ",
+        require_yes=True,
     ):
         print("操作者未确认，未打开串口。", file=sys.stderr)
         return EXIT_AUTHORIZATION
@@ -625,6 +660,181 @@ def _run_experiment(args: argparse.Namespace) -> int:
         print(f"拒绝真实实验：{exc}", file=sys.stderr)
         return EXIT_AUTHORIZATION
     _check_cancel()
+    return _PreparedExperiment(
+        target=target,
+        discovery=discovery,
+        port=port,
+        is_bluetooth=is_bluetooth,
+        binding_direction=binding_direction,
+        enumerated_direction=enumerated_direction,
+        ttl_seconds=ttl_seconds,
+        build=build,
+    )
+
+
+def _attach_and_authenticate_session(
+    session: ConsoleSession,
+    progress: _AttachProgress,
+) -> None:
+    if session.state is SessionState.AWAITING_AUTH_CONFIRMATION:
+        progress.phase = "authentication-confirmation"
+        auth_sync = session.initial_sync
+        auth_diag = auth_sync.diagnostics() if auth_sync is not None else {}
+        print(
+            "DEVICE-STATE=AWAITING_AUTH_CONFIRMATION "
+            "检测到初始登录提示；尚未发送任何凭据，等待人工确认。",
+        )
+        print(
+            "INITIAL-SYNC "
+            f"status={auth_diag.get('status')} "
+            f"chunks={auth_diag.get('chunks')} "
+            f"bytes={auth_diag.get('bytes')}",
+        )
+        if not _confirm(
+            "检测到初始登录提示，可能来自历史终端或当前登录会话。"
+            "确认当前设备确实在等待本次操作者登录且为非生产设备；"
+            "输入 YES 后才允许读取凭据并发送认证: ",
+            require_yes=True,
+        ):
+            raise ConsoleOperatorAbort(
+                "operator declined initial authentication confirmation",
+            )
+        _check_cancel()
+        progress.phase = "authentication"
+        session.confirm_initial_authentication()
+    elif session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
+        progress.sync_candidate = True
+        progress.phase = "sync-confirmation"
+        sync = session.initial_sync
+        sync_diag = sync.diagnostics() if sync is not None else {}
+        errors = ",".join(sync.error_classes) if sync else ""
+        history = ",".join(sync.history_kinds) if sync else ""
+        print(
+            "DEVICE-STATE=AWAITING_SYNC_CONFIRMATION "
+            "检测到历史终端输出；尚未建立可靠会话，禁止查询。",
+        )
+        print(
+            "INITIAL-SYNC "
+            f"status={sync_diag.get('status')} "
+            f"prompt_mode={sync_diag.get('prompt_mode')} "
+            f"prompt_count={sync_diag.get('prompt_count')} "
+            f"errors={errors or 'none'} "
+            f"history={history or 'none'} "
+            f"echo={sync_diag.get('command_echo_suspected')} "
+            f"chunks={sync_diag.get('chunks')} "
+            f"bytes={sync_diag.get('bytes')}",
+        )
+        if not _confirm(
+            "检测到历史终端输出"
+            f"（Prompt 候选={sync.prompt_count if sync else '?'}, "
+            f"错误类别={errors or 'none'}, "
+            f"命令回显={sync_diag.get('command_echo_suspected')}）。"
+            "请独立确认当前设备是空命令行、安全、非生产状态；"
+            "输入 YES 后最多发送一次 CR 建立新 Prompt 边界: ",
+            require_yes=True,
+        ):
+            raise ConsoleOperatorAbort(
+                "operator declined historical terminal sync confirmation",
+            )
+        if not _confirm(
+            "再次确认设备当前无未提交命令，允许发送唯一一次 CR？输入 y 继续: ",
+        ):
+            raise ConsoleOperatorAbort("operator did not confirm sync boundary")
+        _check_cancel()
+        progress.phase = "sync-boundary"
+        session.begin_fresh_boundary()
+        session.wake_once()
+        progress.wake_sent = True
+        progress.wake_confirmed = True
+        progress.phase = "post-wake-attach"
+        session.finish_attach(None, timeout=30.0)
+    elif session.state is SessionState.AWAITING_RETURN:
+        progress.startup_readiness = True
+        progress.phase = "startup-readiness"
+        print(
+            "DEVICE-STATE=AWAITING_RETURN "
+            "设备提示 Press RETURN to get started.; 等待人工唤醒确认。",
+        )
+        if not _confirm(
+            "设备显示 Press RETURN to get started.。"
+            "确认该设备处于安全、非生产实验状态且无未提交命令；"
+            "输入 YES 后最多发送一次 CR 唤醒: ",
+            require_yes=True,
+        ):
+            raise ConsoleOperatorAbort(
+                "operator declined the startup-readiness wake",
+            )
+        if not _confirm("再次确认发送唯一一次 CR 唤醒？输入 y 继续: "):
+            raise ConsoleOperatorAbort("operator did not confirm wake")
+        _check_cancel()
+        progress.phase = "startup-readiness-wake"
+        session.wake_once()
+        progress.wake_sent = True
+        progress.wake_confirmed = True
+        progress.phase = "post-wake-attach"
+        session.finish_attach(None, timeout=30.0)
+    elif session.state is SessionState.AWAITING_PROMPT:
+        progress.phase = "passive-attach"
+        print("DEVICE-STATE=AWAITING_PROMPT 设备当前静默，未返回任何已确认的 EXEC prompt。")
+        if not _confirm(
+            "确认该设备处于安全、非生产实验状态且无未提交命令；"
+            "输入 YES 后最多发送一次 CR 唤醒: ",
+            require_yes=True,
+        ):
+            raise ConsoleOperatorAbort("operator declined the silent-device wake")
+        if not _confirm("再次确认发送唯一一次 CR 唤醒？输入 y 继续: "):
+            raise ConsoleOperatorAbort("operator did not confirm wake")
+        _check_cancel()
+        progress.phase = "wake"
+        session.wake_once()
+        progress.wake_sent = True
+        progress.wake_confirmed = True
+        progress.phase = "post-wake-attach"
+        session.finish_attach(None, timeout=30.0)
+
+
+def _extract_evidence_failure(evidence: ConsoleEvidence) -> dict[str, Any] | None:
+    failed_results = [
+        result for result in evidence.query_results
+        if result.status is QueryStatus.FAILED or result.failure_code
+    ]
+    if evidence.observation.failure_code is None and not failed_results:
+        return None
+    failed = failed_results[0] if failed_results else None
+    return {
+        "stage": evidence.observation.failure_stage or "query",
+        "code": evidence.observation.failure_code or "query-failed",
+        "query": failed.query.value if failed else None,
+        "command": failed.command if failed else None,
+        "command_sent": failed.command_sent if failed else False,
+        "sent_bytes": failed.sent_bytes if failed else 0,
+        "response_bytes": failed.response_bytes if failed else 0,
+        "duration_seconds": failed.duration_seconds if failed else None,
+        "completion_status": failed.completion_status if failed else "unverified",
+    }
+
+
+def _run_experiment(args: argparse.Namespace) -> int:
+    global _ACTIVE_SESSION, _LAST_REPORT_PATH, _RETAINED_CLEANUP_SESSION
+    _LAST_REPORT_PATH = None
+    if cleanup_required():
+        print(
+            "拒绝新会话：上一次 normal/passive cleanup 未确认释放；"
+            "请先重试 cleanup。",
+            file=sys.stderr,
+        )
+        return EXIT_CLEANUP
+    prepared = _prepare_experiment_port(args)
+    if isinstance(prepared, int):
+        return prepared
+    target = prepared.target
+    discovery = prepared.discovery
+    port = prepared.port
+    is_bluetooth = prepared.is_bluetooth
+    binding_direction = prepared.binding_direction
+    enumerated_direction = prepared.enumerated_direction
+    ttl_seconds = prepared.ttl_seconds
+    build = prepared.build
     try:
         authorization = issue_authorization(
             target,
@@ -685,20 +895,19 @@ def _run_experiment(args: argparse.Namespace) -> int:
     authentication_status = "NOT_ATTEMPTED"
     query_status = "NOT_ATTEMPTED"
     attachment_established = False
-    startup_readiness = False
-    sync_candidate = False
+    attach_progress = _AttachProgress()
     error: str | None = None
     cancelled = False
-    wake_sent = False
-    wake_confirmed = False
     final_review_confirmed = False
     primary_failure: dict[str, Any] | None = None
     secondary_failure: dict[str, Any] | None = None
     cleanup_failure: dict[str, Any] | None = None
     operator_cancelled = False
+    enable_attempted = False
     phase = "startup"
     experiment_started = time.monotonic()
     exit_code = EXIT_OK
+    partial_evidence: list[ConsoleEvidence] = []
 
     def record_primary(
         exc: BaseException,
@@ -753,117 +962,11 @@ def _run_experiment(args: argparse.Namespace) -> int:
             attachment_status = "AWAITING_PROMPT"
         attachment_established = session.is_attached
         _check_cancel()
-        if session.state is SessionState.AWAITING_AUTH_CONFIRMATION:
-            phase = "authentication-confirmation"
-            auth_sync = session.initial_sync
-            auth_diag = auth_sync.diagnostics() if auth_sync is not None else {}
-            print(
-                "DEVICE-STATE=AWAITING_AUTH_CONFIRMATION "
-                "检测到初始登录提示；尚未发送任何凭据，等待人工确认。",
-            )
-            print(
-                "INITIAL-SYNC "
-                f"status={auth_diag.get('status')} "
-                f"chunks={auth_diag.get('chunks')} "
-                f"bytes={auth_diag.get('bytes')}",
-            )
-            if not _confirm(
-                "检测到初始登录提示，可能来自历史终端或当前登录会话。"
-                "确认当前设备确实在等待本次操作者登录且为非生产设备；"
-                "输入 YES 后才允许读取凭据并发送认证: ",
-            ):
-                raise ConsoleOperatorAbort(
-                    "operator declined initial authentication confirmation",
-                )
-            _check_cancel()
-            phase = "authentication"
-            session.confirm_initial_authentication()
-        elif session.state is SessionState.AWAITING_SYNC_CONFIRMATION:
-            sync_candidate = True
-            phase = "sync-confirmation"
-            sync = session.initial_sync
-            sync_diag = sync.diagnostics() if sync is not None else {}
-            errors = ",".join(sync.error_classes) if sync else ""
-            history = ",".join(sync.history_kinds) if sync else ""
-            print(
-                "DEVICE-STATE=AWAITING_SYNC_CONFIRMATION "
-                "检测到历史终端输出；尚未建立可靠会话，禁止查询。",
-            )
-            print(
-                "INITIAL-SYNC "
-                f"status={sync_diag.get('status')} "
-                f"prompt_mode={sync_diag.get('prompt_mode')} "
-                f"prompt_count={sync_diag.get('prompt_count')} "
-                f"errors={errors or 'none'} "
-                f"history={history or 'none'} "
-                f"echo={sync_diag.get('command_echo_suspected')} "
-                f"chunks={sync_diag.get('chunks')} "
-                f"bytes={sync_diag.get('bytes')}",
-            )
-            if not _confirm(
-                "检测到历史终端输出"
-                f"（Prompt 候选={sync.prompt_count if sync else '?'}, "
-                f"错误类别={errors or 'none'}, "
-                f"命令回显={sync_diag.get('command_echo_suspected')}）。"
-                "请独立确认当前设备是空命令行、安全、非生产状态；"
-                "输入 YES 后最多发送一次 CR 建立新 Prompt 边界: ",
-            ):
-                raise ConsoleOperatorAbort(
-                    "operator declined historical terminal sync confirmation",
-                )
-            if not _confirm(
-                "再次确认设备当前无未提交命令，允许发送唯一一次 CR？输入 y 继续: ",
-            ):
-                raise ConsoleOperatorAbort("operator did not confirm sync boundary")
-            _check_cancel()
-            phase = "sync-boundary"
-            session.begin_fresh_boundary()
-            session.wake_once()
-            wake_sent = True
-            wake_confirmed = True
-            phase = "post-wake-attach"
-            session.finish_attach(None, timeout=30.0)
-        elif session.state is SessionState.AWAITING_RETURN:
-            startup_readiness = True
-            phase = "startup-readiness"
-            print(
-                "DEVICE-STATE=AWAITING_RETURN "
-                "设备提示 Press RETURN to get started.; 等待人工唤醒确认。",
-            )
-            if not _confirm(
-                "设备显示 Press RETURN to get started.。"
-                "确认该设备处于安全、非生产实验状态且无未提交命令；"
-                "输入 YES 后最多发送一次 CR 唤醒: ",
-            ):
-                raise ConsoleOperatorAbort(
-                    "operator declined the startup-readiness wake",
-                )
-            if not _confirm("再次确认发送唯一一次 CR 唤醒？输入 y 继续: "):
-                raise ConsoleOperatorAbort("operator did not confirm wake")
-            _check_cancel()
-            phase = "startup-readiness-wake"
-            session.wake_once()
-            wake_sent = True
-            wake_confirmed = True
-            phase = "post-wake-attach"
-            session.finish_attach(None, timeout=30.0)
-        elif session.state is SessionState.AWAITING_PROMPT:
-            phase = "passive-attach"
-            print("DEVICE-STATE=AWAITING_PROMPT 设备当前静默，未返回任何已确认的 EXEC prompt。")
-            if not _confirm(
-                "确认该设备处于安全、非生产实验状态且无未提交命令；"
-                "输入 YES 后最多发送一次 CR 唤醒: ",
-            ):
-                raise ConsoleOperatorAbort("operator declined the silent-device wake")
-            if not _confirm("再次确认发送唯一一次 CR 唤醒？输入 y 继续: "):
-                raise ConsoleOperatorAbort("operator did not confirm wake")
-            _check_cancel()
-            phase = "wake"
-            session.wake_once()
-            wake_sent = True
-            wake_confirmed = True
-            phase = "post-wake-attach"
-            session.finish_attach(None, timeout=30.0)
+        try:
+            _attach_and_authenticate_session(session, attach_progress)
+        finally:
+            if attach_progress.phase != "startup":
+                phase = attach_progress.phase
         if not session.is_attached:
             raise SessionError("no reliable EXEC prompt after passive attach/wake")
         attachment_established = True
@@ -874,6 +977,9 @@ def _run_experiment(args: argparse.Namespace) -> int:
                 "当前为 USER EXEC；是否需要发送 enable 进入 privileged EXEC？"
                 "密码仅在出现提示时安全读取。输入 y 继续: ",
             ):
+                _check_cancel()
+                phase = "enable"
+                enable_attempted = True
                 session.enable_with_operator()
         if session.state is SessionState.PRIVILEGED_EXEC:
             print("DEVICE-STATE=PRIVILEGED_EXEC 已进入 Privileged EXEC。")
@@ -890,7 +996,6 @@ def _run_experiment(args: argparse.Namespace) -> int:
         )
         adapter = CiscoObservationAdapter()
         remaining = authorization.remaining_seconds() or 0.0
-        partial_evidence: list[ConsoleEvidence] = []
 
         def retain_partial(
             observation: Any,
@@ -908,6 +1013,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         query_status = "IN_PROGRESS"
         evidence = adapter.observe(
             session,
+            cancel_event=_PENDING_CANCEL,
             expected_pid=target.expected_pid,
             expected_release=target.expected_release,
             query_hook=_operator_query_hook(session),
@@ -915,31 +1021,9 @@ def _run_experiment(args: argparse.Namespace) -> int:
             deadline_seconds=min(290.0, max(10.0, remaining - 1.0)),
             partial_evidence_callback=retain_partial,
         )
-        failed_results = [
-            result for result in evidence.query_results
-            if result.status is QueryStatus.FAILED or result.failure_code
-        ]
-        evidence_failure = evidence.observation.failure_code is not None or bool(
-            failed_results,
-        )
-        if evidence_failure:
+        primary_failure = _extract_evidence_failure(evidence)
+        if primary_failure is not None:
             query_status = "FAILED"
-            failed = failed_results[0] if failed_results else None
-            primary_failure = {
-                "stage": evidence.observation.failure_stage or "query",
-                "code": evidence.observation.failure_code or "query-failed",
-                "query": failed.query.value if failed else None,
-                "command": failed.command if failed else None,
-                "command_sent": failed.command_sent if failed else False,
-                "sent_bytes": failed.sent_bytes if failed else 0,
-                "response_bytes": failed.response_bytes if failed else 0,
-                "duration_seconds": (
-                    failed.duration_seconds if failed else None
-                ),
-                "completion_status": (
-                    failed.completion_status if failed else "unverified"
-                ),
-            }
             error = (
                 f"query: {primary_failure['code']} "
                 f"stage={primary_failure['stage']}"
@@ -954,6 +1038,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
             phase = "final-review"
             final_review_confirmed = _confirm(
                 "请核对以上全部脱敏查询结果；确认本次只读流程结束时输入 YES: ",
+                require_yes=True,
             )
             _check_cancel()
             if not final_review_confirmed:
@@ -970,7 +1055,8 @@ def _run_experiment(args: argparse.Namespace) -> int:
                 if session.is_attached:
                     authorization.check_active()
     except LabAuthorizationError as exc:
-        if primary_failure is not None:
+        had_primary = primary_failure is not None
+        if had_primary:
             secondary_failure = {
                 "stage": phase,
                 "code": f"authorization:{exc}",
@@ -978,7 +1064,6 @@ def _run_experiment(args: argparse.Namespace) -> int:
             }
         else:
             record_primary(exc, fallback_stage=phase, fallback_code="authorization")
-        if primary_failure is None:
             error = f"authorization: {exc}"
         exit_code = EXIT_AUTHORIZATION
     except IdentityConflict as exc:
@@ -987,7 +1072,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         exit_code = EXIT_IDENTITY
         if partial_evidence:
             evidence = partial_evidence[0]
-    except ConsoleOperatorAbort as exc:
+    except (ConsoleOperatorAbort, DiscoveryCancelled) as exc:
         operator_cancelled = True
         cancelled = True
         error = f"operator: {exc}"
@@ -1015,51 +1100,50 @@ def _run_experiment(args: argparse.Namespace) -> int:
         cleanup_status = "CLEANUP_REQUIRED"
         exit_code = EXIT_CLEANUP
     except SessionError as exc:
-        record_primary(exc, fallback_stage=phase, fallback_code="session")
-        error = f"session: {exc}"
+        if _PENDING_CANCEL.is_set():
+            operator_cancelled = True
+            cancelled = True
+            error = f"operator: {exc}"
+        else:
+            record_primary(exc, fallback_stage=phase, fallback_code="session")
+            error = f"session: {exc}"
         exit_code = EXIT_TRANSPORT
     except Exception as exc:
         record_primary(exc, fallback_stage=phase, fallback_code="unexpected")
         error = f"unexpected: {type(exc).__name__}"
         exit_code = EXIT_TRANSPORT
     finally:
-        if connection_state == "OPENED":
-            try:
-                session.close()
-                cleanup_status = "RELEASED"
-                connection_state = "RELEASED"
-                with _ACTIVE_LOCK:
-                    if _RETAINED_CLEANUP_SESSION is session:
-                        _RETAINED_CLEANUP_SESSION = None
-            except SessionCleanupError as exc:
-                cleanup_status = "CLEANUP_REQUIRED"
-                connection_state = "CLEANUP_REQUIRED"
-                cleanup_failure = {
-                    "stage": "cleanup",
-                    "code": "cleanup-failed",
-                    "exception_type": type(exc).__name__,
-                }
-                exit_code = EXIT_CLEANUP
-                with _ACTIVE_LOCK:
-                    _RETAINED_CLEANUP_SESSION = session
-        elif connection_state == "OPEN_FAILED":
-            try:
-                session.close()
-                cleanup_status = "RELEASED"
-                with _ACTIVE_LOCK:
-                    if _RETAINED_CLEANUP_SESSION is session:
-                        _RETAINED_CLEANUP_SESSION = None
-            except SessionCleanupError as exc:
-                cleanup_status = "CLEANUP_REQUIRED"
-                cleanup_failure = {
-                    "stage": "cleanup",
-                    "code": "cleanup-failed",
-                    "exception_type": type(exc).__name__,
-                }
-                exit_code = EXIT_CLEANUP
-                with _ACTIVE_LOCK:
-                    _RETAINED_CLEANUP_SESSION = session
-        authorization.cancel()
+        try:
+            if connection_state in {"OPENED", "OPEN_FAILED"}:
+                try:
+                    session.close()
+                    cleanup_status = "RELEASED"
+                    if connection_state == "OPENED":
+                        connection_state = "RELEASED"
+                    with _ACTIVE_LOCK:
+                        if _RETAINED_CLEANUP_SESSION is session:
+                            _RETAINED_CLEANUP_SESSION = None
+                    if exit_code == EXIT_CLEANUP:
+                        cleanup_failure = None
+                        exit_code = (
+                            EXIT_TRANSPORT
+                            if (primary_failure is not None or operator_cancelled)
+                            else EXIT_OK
+                        )
+                except Exception as exc:
+                    cleanup_status = "CLEANUP_REQUIRED"
+                    if connection_state == "OPENED":
+                        connection_state = "CLEANUP_REQUIRED"
+                    cleanup_failure = {
+                        "stage": "cleanup",
+                        "code": "cleanup-failed",
+                        "exception_type": type(exc).__name__,
+                    }
+                    exit_code = EXIT_CLEANUP
+                    with _ACTIVE_LOCK:
+                        _RETAINED_CLEANUP_SESSION = session
+        finally:
+            authorization.cancel()
 
     if evidence is not None:
         completed_queries = {
@@ -1101,7 +1185,16 @@ def _run_experiment(args: argparse.Namespace) -> int:
         attachment_status = "ATTACHED"
     elif transport_status == "OPENED":
         attachment_status = "FAILED"
-    if session.authentication_completed:
+    if (
+        (primary_failure is not None and primary_failure.get("stage") == "authentication")
+        or (
+            enable_attempted
+            and phase == "enable"
+            and (primary_failure is not None or operator_cancelled)
+        )
+    ):
+        authentication_status = "FAILED"
+    elif session.authentication_completed:
         authentication_status = "COMPLETED"
     elif session.authentication_prompt_seen:
         authentication_status = "FAILED"
@@ -1124,7 +1217,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
     if primary_failure is not None:
         primary_stage = str(primary_failure.get("stage") or "")
         if primary_stage in {
-            "transport-open", "passive-attach", "authentication", "query",
+            "open", "transport-open", "passive-attach", "authentication", "query",
             "send", "read", "parse", "authorize-query",
         }:
             phase = (
@@ -1162,10 +1255,10 @@ def _run_experiment(args: argparse.Namespace) -> int:
         "overall_connection_status": overall_connection_status,
         "transport_opened": session.transport_ever_opened,
         "transport_open_attempted": transport_status != "NOT_ATTEMPTED",
-        "wake_sent": wake_sent,
-        "wake_confirmed": wake_confirmed,
-        "startup_readiness": startup_readiness,
-        "sync_candidate": sync_candidate,
+        "wake_sent": attach_progress.wake_sent,
+        "wake_confirmed": attach_progress.wake_confirmed,
+        "startup_readiness": attach_progress.startup_readiness,
+        "sync_candidate": attach_progress.sync_candidate,
         "terminal": session.terminal_diagnostics,
     }
     experiment_verdict = (
@@ -1188,10 +1281,10 @@ def _run_experiment(args: argparse.Namespace) -> int:
         "authentication_status": authentication_status,
         "query_status": query_status,
         "cleanup_status": cleanup_status,
-        "wake_sent": wake_sent,
-        "wake_confirmed": wake_confirmed,
-        "startup_readiness": startup_readiness,
-        "sync_candidate": sync_candidate,
+        "wake_sent": attach_progress.wake_sent,
+        "wake_confirmed": attach_progress.wake_confirmed,
+        "startup_readiness": attach_progress.startup_readiness,
+        "sync_candidate": attach_progress.sync_candidate,
         "sync_boundary_confirmed": session.sync_boundary_confirmed,
         "operator_confirmations": confirmations[0],
         "operator_final_review": final_review_confirmed,
@@ -1218,7 +1311,7 @@ def _run_experiment(args: argparse.Namespace) -> int:
         )
     except Exception as exc:
         print(f"报告写入失败: {type(exc).__name__}", file=sys.stderr)
-        return EXIT_TRANSPORT
+        return EXIT_CLEANUP if exit_code == EXIT_CLEANUP else EXIT_TRANSPORT
     _LAST_REPORT_PATH = output_dir / "console-lab-report.json"
     print(f"\n报告: {_LAST_REPORT_PATH}")
     print(f"摘要: {output_dir / 'console-lab-summary.txt'}")
@@ -1261,21 +1354,32 @@ def _run_experiment(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    if args.self_test:
-        try:
-            return run_self_test()
-        except Exception as exc:
-            print(f"CONSOLE-LAB SELF-TEST FAIL: {type(exc).__name__}", file=sys.stderr)
-            return EXIT_TRANSPORT
-    if args.artifact_check:
-        return run_artifact_check()
-    if args.list_ports:
-        return run_list_ports(as_json=args.json)
-    if not args.target:
-        _parser().print_help()
-        return EXIT_USAGE
-    return run_experiment(args)
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+    try:
+        args = _parser().parse_args(argv)
+        if args.self_test:
+            try:
+                return run_self_test()
+            except Exception as exc:
+                print(f"CONSOLE-LAB SELF-TEST FAIL: {type(exc).__name__}", file=sys.stderr)
+                return EXIT_TRANSPORT
+        if args.artifact_check:
+            return run_artifact_check()
+        if args.list_ports:
+            return run_list_ports(as_json=args.json)
+        if not args.target:
+            _parser().print_help()
+            return EXIT_USAGE
+        return run_experiment(args)
+    except KeyboardInterrupt:
+        print("操作者中断。", file=sys.stderr)
+        return EXIT_TRANSPORT
 
 
 __all__ = [

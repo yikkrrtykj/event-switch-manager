@@ -941,3 +941,40 @@ def test_r93_fixture_provenance_records_missing_passive_report_without_false_agg
     assert assumption["inferred_text_hypothesis"] is True
     assert assumption["synthetic_chunk_lengths"] is True
     assert assumption["synthetic_timing"] is True
+
+
+@pytest.mark.parametrize("raw", ["  rommon >\r\n", "  R1(config)#\r\n", "  switch:\r\n"])
+def test_initial_sync_rejects_indented_unsafe_prompts(raw: str) -> None:
+    sync = InitialTerminalSynchronizer()
+    sync.feed(raw, at=0.0)
+    result = sync.finalize()
+    assert result.status is SyncStatus.FAILED
+
+
+def test_initial_sync_user_access_verification_banner_rules() -> None:
+    sync = InitialTerminalSynchronizer()
+    sync.feed("User Access Verification\r\nUsername: ", at=0.0)
+    result = sync.finalize()
+    assert result.status is SyncStatus.AUTH_PROMPT
+    assert result.auth_prompt is AuthPromptKind.USERNAME
+
+    dup = InitialTerminalSynchronizer()
+    dup.feed(
+        "User Access Verification\r\nUser Access Verification\r\nUsername: ",
+        at=0.0,
+    )
+    assert dup.finalize().status is SyncStatus.FAILED
+
+    lone = InitialTerminalSynchronizer()
+    lone.feed("User Access Verification\r\n", at=0.0)
+    assert lone.finalize().status is SyncStatus.FAILED
+
+
+def test_initial_sync_final_prompt_terminated_tracks_newline() -> None:
+    unterminated = InitialTerminalSynchronizer()
+    unterminated.feed("R1#", at=0.0)
+    assert unterminated.finalize().final_prompt_terminated is False
+
+    terminated = InitialTerminalSynchronizer()
+    terminated.feed("R1#\r\n", at=0.0)
+    assert terminated.finalize().final_prompt_terminated is True

@@ -12,7 +12,7 @@ import sys
 
 def main() -> int:
     args = list(sys.argv[1:])
-    if not args or args[0] == "--gui-smoke":
+    if not args or "--gui-smoke" in args:
         from event_switch_manager.lab_runner.gui import main as gui_main
 
         return gui_main(args)

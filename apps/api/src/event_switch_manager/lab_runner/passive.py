@@ -29,11 +29,15 @@ from event_switch_manager.console.lease import (
     ConsoleLease,
     ConsoleLeaseManager,
     default_lease_manager,
+    normalize_endpoint,
 )
 from event_switch_manager.console.parser import (
+    ConsoleOutputLimit,
+    ConsolePaginationLimit,
     ConsolePromptParser,
     ParserEvent,
     ParserEventKind,
+    prompt_identity_token,
 )
 from event_switch_manager.console.redaction import redact_console_output
 from event_switch_manager.console.transport import SerialParameters
@@ -65,12 +69,20 @@ _LONG_TOKEN = re.compile(r"\b[A-Za-z0-9+/=_-]{16,}\b")
 _SECRETISH = re.compile(r"(?i)\b(?:password|secret|username)\b\s*[:=]\s*\S+")
 
 
-def _mask_preview(text: str, secrets: tuple[str, ...] = ()) -> str:
+def _mask_preview(
+    text: str,
+    secrets: tuple[str, ...] = (),
+    secret_pattern: re.Pattern[str] | None = None,
+) -> str:
     """Return a bounded structural preview; never return a raw transcript."""
     redacted = _ANSI.sub(" <ANSI> ", text)
-    for secret in secrets:
-        if secret:
-            redacted = redacted.replace(secret, "<identity>")
+    if secret_pattern is not None:
+        redacted = secret_pattern.sub("<identity>", redacted)
+    elif secrets:
+        ordered = sorted((item for item in secrets if item), key=len, reverse=True)
+        if ordered:
+            pattern = re.compile("|".join(re.escape(item) for item in ordered), re.IGNORECASE)
+            redacted = pattern.sub("<identity>", redacted)
     redacted = _SECRETISH.sub("<REDACTED>", redacted)
     redacted = _IP.sub("<ip>", redacted)
     redacted = _MAC.sub("<mac>", redacted)
@@ -98,34 +110,43 @@ class _LineRedactor:
     """
 
     def __init__(self, secrets: tuple[str, ...]) -> None:
-        self._secrets = tuple(secret for secret in secrets if secret)
+        ordered = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+        self._secrets = tuple(ordered)
+        self._secret_pattern: re.Pattern[str] | None = (
+            re.compile("|".join(re.escape(secret) for secret in ordered), re.IGNORECASE)
+            if ordered else None
+        )
         self._max_secret = max((len(secret) for secret in self._secrets), default=0)
         self._pending = ""
 
     def _safe(self, text: str) -> str:
-        for secret in self._secrets:
-            text = re.sub(
-                re.escape(secret),
-                "<identity>",
-                text,
-                flags=re.IGNORECASE,
-            )
-        return _mask_preview(text)
+        stripped = _ANSI.sub("", text)
+        if self._secret_pattern is not None:
+            stripped = self._secret_pattern.sub("<identity>", stripped)
+        return _mask_preview(stripped)
 
     def feed(self, chunk: str) -> str:
         self._pending += chunk
         parts: list[str] = []
-        while True:
-            positions = [index for index in (
-                self._pending.find("\n"), self._pending.find("\r"),
-            ) if index >= 0]
-            if not positions:
+        pending = self._pending
+        start = 0
+        length = len(pending)
+        while start < length:
+            nl = pending.find("\n", start)
+            cr = pending.find("\r", start)
+            if nl < 0 and cr < 0:
                 break
-            boundary = min(positions) + 1
-            line, self._pending = self._pending[:boundary], self._pending[boundary:]
-            parts.append(self._safe(line))
+            if nl < 0:
+                boundary = cr + 1
+            elif cr < 0:
+                boundary = nl + 1
+            else:
+                boundary = min(nl, cr) + 1
+            parts.append(self._safe(pending[start:boundary]))
+            start = boundary
+        self._pending = pending[start:]
         if len(self._pending) > _PREVIEW_CHARS * 4:
-            keep = max(self._max_secret, 1)
+            keep = min(max(self._max_secret, 1), _PREVIEW_CHARS * 2)
             held = self._pending[-keep:]
             excess = self._pending[:-keep]
             self._pending = held
@@ -165,13 +186,6 @@ def _structure_preview(text: str) -> str:
     return preview[:_PREVIEW_CHARS] + (
         "<truncated>" if len(preview) > _PREVIEW_CHARS else ""
     )
-
-
-def _identity_token(prompt: str | None, mode: str | None) -> str | None:
-    if not prompt:
-        return None
-    material = f"{prompt}|{mode or 'unknown'}".encode()
-    return hashlib.sha256(material).hexdigest()[:16]
 
 
 @dataclass
@@ -254,9 +268,10 @@ def _select_passive_port(
     manual_bluetooth_binding: bool,
     requested_direction: str,
 ) -> SerialPortInfo:
+    target_endpoint = normalize_endpoint(requested)
     matches = [
         port for port in discovery.ports
-        if port.port.casefold() == requested.casefold()
+        if normalize_endpoint(port.port) == target_endpoint
     ]
     if len(matches) != 1:
         raise ValueError("selected COM endpoint is not uniquely enumerated")
@@ -279,275 +294,46 @@ def _select_passive_port(
     return port
 
 
-def run_passive_diagnostics(
-    args: Any,
-    *,
-    callbacks: PassiveCallbacks | None = None,
-    cancel_event: threading.Event | None = None,
-    discovery_factory: Callable[[], SerialDiscovery] | None = None,
-    serial_factory: Callable[[str, SerialParameters], Any] | None = None,
-    lease_manager: ConsoleLeaseManager | None = None,
-) -> PassiveDiagnosticResult:
-    """Receive terminal bytes only; the only serial methods used are open/read/close."""
-    if not bool(getattr(args, "operator_confirmed", False)):
-        raise PermissionError("passive diagnostics require operator confirmation")
-    if cleanup_required():
-        raise PermissionError(
-            "previous passive cleanup is unconfirmed; retry cleanup first",
-        )
-    output_root = Path(getattr(args, "output_dir", "console-lab-output"))
-    target = get_target(str(args.target))
-    requested_direction = str(
-        getattr(args, "bluetooth_direction", "unknown"),
-    )
-    manual_bt = bool(getattr(args, "manual_bluetooth_binding", False))
-    duration = float(getattr(args, "duration_seconds", 10.0))
-    duration = min(MAX_DURATION_SECONDS, max(1.0, duration))
-    enumerate_ports = discovery_factory or discover_serial_ports
-    discovery = enumerate_ports()
-    port = _select_passive_port(
-        discovery,
-        str(args.com),
-        manual_bluetooth_binding=manual_bt,
-        requested_direction=requested_direction,
-    )
-    is_bt = port.transport_kind is PortTransportKind.BLUETOOTH_SPP
-    build = LabBuildMetadata.load()
-    build.require_frozen()
-    authorization = issue_authorization(
-        target,
-        com_endpoint=port.port,
-        adapter_identity=port.adapter_identity,
-        ttl_seconds=max(60.0, duration + 60.0),
-        operator_confirmed=True,
-        artifact_sha256=build.artifact_sha256,
-        software_git_sha=build.software_git_sha,
-        binding_mode="manual-bluetooth" if is_bt else "stable-usb",
-        identity_confidence="manual-bound" if is_bt else "stable",
-        bluetooth_direction=requested_direction if is_bt else None,
-        enumerated_bluetooth_direction=(
-            port.bluetooth_direction.value if is_bt else None
-        ),
-    )
-    transport = AuthorizedSerialTransport(
-        authorization,
-        parameters=SerialParameters(),
-        # transport.open() must re-enumerate immediately before opening and
-        # validate the authorization against the fresh device identity.
-        discovery=enumerate_ports,
-        serial_factory=serial_factory,
-    )
-    output_dir = output_root / f"passive-{authorization.experiment_id[:12]}"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    parser = ConsolePromptParser()
-    events: list[dict[str, Any]] = []
-    chunks: list[dict[str, Any]] = []
-    transport_opened = False
-    cleanup_status = "NOT_ATTEMPTED"
-    lease = None
-    sensitive_values = tuple(
-        value for value in (
-            port.adapter_identity,
-            port.serial_number,
-            port.location,
-            port.bluetooth_name,
-            port.pnp_instance_identity,
-            port.remote_bluetooth_identity,
-        ) if value
-    )
-    primary_failure: dict[str, Any] | None = None
-    error: str | None = None
-    redactor = _LineRedactor(sensitive_values)
-    status = "COMPLETED"
-    stream_offset = 0
-    stream_bytes = 0
-    last_prompt_event: dict[str, Any] | None = None
-    last_chunk_preview: str | None = None
-    active = threading.Event() if cancel_event is None else cancel_event
-    opened_at = time.monotonic()
-
-    def notify(message: str) -> None:
-        if callbacks and callbacks.on_status:
-            callbacks.on_status(message)
-
-    try:
-        manager = lease_manager or default_lease_manager()
-        lease = manager.acquire(
-            port.adapter_identity,
-            "passive-terminal-diagnostic",
-            endpoint=port.port,
-        )
-        authorization.authorize_open(transport)
-        transport.open()
-        transport_opened = True
-        opened_at = time.monotonic()
-        notify("passive: transport OPENED; receive-only (no bytes will be sent)")
-        deadline = opened_at + duration
-        while time.monotonic() < deadline and not active.is_set():
-            authorization.check_active()
-            if len(events) >= MAX_PASSIVE_EVENTS or len(chunks) >= MAX_PASSIVE_CHUNKS:
-                status = "BOUNDED_LIMIT"
-                break
-            if transport.pending_data():
-                chunk = transport.read_chunk(0.1)
-            else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                chunk = transport.read_chunk(min(0.25, remaining))
-            if not chunk:
-                continue
-            now = time.monotonic()
-            length = len(chunk.encode("utf-8"))
-            stream_offset += length
-            stream_bytes += length
-            live_preview = redactor.feed(chunk)
-            chunk_record = {
-                "chunk": len(chunks),
-                "length": length,
-                "offset_bytes": stream_offset,
-                "relative_seconds": round(now - opened_at, 6),
-                # Persisted previews are structural-only; live content is
-                # redacted in memory and never written to the diagnostic ZIP.
-                "preview": _structure_preview(chunk),
-                "preview_kind": "structural",
-            }
-            chunks.append(chunk_record)
-            last_chunk_preview = str(chunk_record["preview"])
-            if callbacks and callbacks.on_chunk:
-                callbacks.on_chunk(chunk_record)
-            if live_preview and callbacks and callbacks.on_event:
-                callbacks.on_event(f"[RX {length}b] {live_preview}")
-            for event in parser.feed(chunk):
-                if len(events) >= MAX_PASSIVE_EVENTS:
-                    status = "BOUNDED_LIMIT"
-                    break
-                record = _event_record(
-                    event,
-                    index=len(events),
-                    chunk_index=len(chunks) - 1,
-                    stream_offset=stream_offset,
-                    opened_at=opened_at,
-                    identity=parser.last_prompt_identity,
-                )
-                events.append(record)
-                if last_prompt_event is not None:
-                    last_prompt_event["after_preview"] = _structure_preview(
-                        last_chunk_preview,
-                    )
-                    last_prompt_event = None
-                if event.kind is ParserEventKind.PROMPT:
-                    last_prompt_event = record
-                if callbacks and callbacks.on_event:
-                    callbacks.on_event(
-                        f"[PARSER {record['kind']}] {record.get('preview', '')}",
-                    )
-                if event.kind is ParserEventKind.AUTH_PROMPT:
-                    status = "AUTH_PROMPT_OBSERVED"
-                    primary_failure = {
-                        "stage": "authentication",
-                        "code": "auth-prompt-observed",
-                    }
-                    raise _PassiveStop("authentication prompt observed; no bytes sent")
-                if event.kind is ParserEventKind.UNSAFE_STATE:
-                    status = "UNSAFE_STATE"
-                    primary_failure = {
-                        "stage": "terminal",
-                        "code": event.reason or "unsafe-state",
-                    }
-                    raise _PassiveStop("unsafe terminal state observed")
-                if len(events) >= MAX_PASSIVE_EVENTS:
-                    status = "BOUNDED_LIMIT"
-                    break
-            if status == "BOUNDED_LIMIT":
-                break
-            if active.is_set():
-                status = "CANCELLED"
-                break
-            if parser.prompt_collision:
-                status = "PROMPT_COLLISION"
-                primary_failure = {
-                    "stage": "terminal",
-                    "code": "prompt-collision",
-                    "collision_reason": parser.prompt_collision_reason,
-                }
-                break
-            if parser.buffered_bytes > MAX_PASSIVE_BYTES:
-                status = "BOUNDED_LIMIT"
-                primary_failure = {
-                    "stage": "terminal",
-                    "code": "buffer-limit",
-                }
-                break
-            if stream_offset > MAX_PASSIVE_BYTES:
-                status = "BOUNDED_LIMIT"
-                break
-    except _PassiveStop as exc:
-        error = str(exc)
-    except LabSerialError as exc:
-        status = "OPEN_FAILED" if not transport_opened else "READ_FAILED"
-        primary_failure = {
-            "stage": exc.stage,
-            "code": exc.code,
-            "exception_type": exc.exception_type,
-            "os_error_type": exc.os_error_type,
-            "winerror": exc.winerror,
-            "errno": exc.errno,
-        }
-        error = f"{exc.stage}:{exc.code}"
-    except Exception as exc:
-        status = "FAILED" if transport_opened else "OPEN_FAILED"
-        primary_failure = {
-            "stage": "transport" if not transport_opened else "receive",
-            "code": getattr(exc, "code", type(exc).__name__),
-            "exception_type": type(exc).__name__,
-        }
-        error = f"{primary_failure['stage']}:{primary_failure['code']}"
-    finally:
-        tail_preview = redactor.flush()
-        if tail_preview and callbacks and callbacks.on_event:
-            callbacks.on_event(f"[RX tail] {tail_preview}")
-        try:
-            transport.close()
-            if lease is not None:
-                lease.release()
-            authorization.cancel()
-            cleanup_status = "RELEASED"
-        except Exception as exc:
-            cleanup_status = "CLEANUP_REQUIRED"
-            primary_failure = primary_failure or {
-                "stage": "cleanup",
-                "code": "cleanup-failed",
-                "exception_type": type(exc).__name__,
-            }
-            status = "CLEANUP_REQUIRED"
-            if lease is not None:
-                _retain_cleanup(
-                    _PassiveCleanupHandle(transport, lease, authorization),
-                )
-        duration_actual = round(time.monotonic() - opened_at, 6)
-
+def _clamp_preview_budget(
+    chunks: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> None:
     preview_budget = MAX_PASSIVE_PREVIEW_TOTAL
+    exhausted = "<preview-budget-exhausted>"
     for item in (*chunks, *events):
-        if "preview" in item:
-            preview_text = str(item["preview"])
+        for key in ("preview", "before_preview", "after_preview"):
+            if key not in item or item[key] is None:
+                continue
+            value = str(item[key])
             if preview_budget <= 0:
-                item["preview"] = "<preview-budget-exhausted>"
+                item[key] = exhausted
+            elif len(value) > preview_budget:
+                item[key] = value[:preview_budget]
+                preview_budget = 0
             else:
-                preview_budget -= len(preview_text)
-        if "before_preview" in item:
-            before = str(item["before_preview"])
-            if preview_budget <= 0:
-                item["before_preview"] = "<preview-budget-exhausted>"
-            else:
-                preview_budget -= len(before)
-        if "after_preview" in item and item["after_preview"] is not None:
-            after = str(item["after_preview"])
-            if preview_budget <= 0:
-                item["after_preview"] = "<preview-budget-exhausted>"
-            else:
-                preview_budget -= len(after)
+                preview_budget -= len(value)
 
+
+def _write_passive_artifacts(
+    output_dir: Path,
+    *,
+    status: str,
+    error: str | None,
+    port: SerialPortInfo,
+    is_bt: bool,
+    requested_direction: str,
+    transport_opened: bool,
+    duration_actual: float,
+    cleanup_status: str,
+    authorization: Any,
+    build: LabBuildMetadata,
+    chunks: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    stream_bytes: int,
+    parser: ConsolePromptParser,
+    duration: float,
+    primary_failure: dict[str, Any] | None,
+) -> tuple[Path, Path, Path, Path | None]:
     report = {
         "schema": "console-lab-passive-diagnostics-v1",
         "mode": "receive-only",
@@ -636,6 +422,333 @@ def run_passive_diagnostics(
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         checksum_lines.append(f"{digest}  {path.name}")
     checksum_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+    return report_path, summary_path, events_path, checksum_path
+
+
+def _receive_passive_stream(
+    transport: AuthorizedSerialTransport,
+    authorization: Any,
+    parser: ConsolePromptParser,
+    redactor: _LineRedactor,
+    *,
+    duration: float,
+    opened_at: float,
+    active: threading.Event,
+    callbacks: PassiveCallbacks | None,
+    chunks: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> tuple[str, int, dict[str, Any] | None]:
+    status = "COMPLETED"
+    stream_offset = 0
+    stream_bytes = 0
+    last_prompt_event: dict[str, Any] | None = None
+    primary_failure: dict[str, Any] | None = None
+    deadline = opened_at + duration
+    while time.monotonic() < deadline and not active.is_set():
+        authorization.check_active()
+        if len(events) >= MAX_PASSIVE_EVENTS or len(chunks) >= MAX_PASSIVE_CHUNKS:
+            status = "BOUNDED_LIMIT"
+            break
+        if transport.pending_data():
+            chunk = transport.read_chunk(0.1)
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            chunk = transport.read_chunk(min(0.25, remaining))
+        if not chunk:
+            continue
+        now = time.monotonic()
+        length = len(chunk.encode("utf-8"))
+        stream_offset += length
+        stream_bytes += length
+        live_preview = redactor.feed(chunk)
+        structural = _structure_preview(chunk)
+        chunk_record = {
+            "chunk": len(chunks),
+            "length": length,
+            "offset_bytes": stream_offset,
+            "relative_seconds": round(now - opened_at, 6),
+            # Persisted previews are structural-only; live content is
+            # redacted in memory and never written to the diagnostic ZIP.
+            "preview": structural,
+            "preview_kind": "structural",
+        }
+        chunks.append(chunk_record)
+        if last_prompt_event is not None and last_prompt_event["after_preview"] is None:
+            last_prompt_event["after_preview"] = structural
+            last_prompt_event = None
+        if callbacks and callbacks.on_chunk:
+            callbacks.on_chunk(chunk_record)
+        if live_preview and callbacks and callbacks.on_event:
+            callbacks.on_event(f"[RX {length}b] {live_preview}")
+        try:
+            parsed_events = parser.feed(chunk)
+        except (ConsoleOutputLimit, ConsolePaginationLimit) as exc:
+            status = "BOUNDED_LIMIT"
+            primary_failure = {
+                "stage": "terminal",
+                "code": (
+                    "buffer-limit"
+                    if isinstance(exc, ConsoleOutputLimit)
+                    else "pagination-limit"
+                ),
+            }
+            break
+        for event in parsed_events:
+            if len(events) >= MAX_PASSIVE_EVENTS:
+                status = "BOUNDED_LIMIT"
+                break
+            record = _event_record(
+                event,
+                index=len(events),
+                chunk_index=len(chunks) - 1,
+                stream_offset=stream_offset,
+                opened_at=opened_at,
+            )
+            events.append(record)
+            if event.kind is ParserEventKind.PROMPT:
+                last_prompt_event = record
+            if callbacks and callbacks.on_event:
+                callbacks.on_event(
+                    f"[PARSER {record['kind']}] {record.get('preview', '')}",
+                )
+            if event.kind is ParserEventKind.AUTH_PROMPT:
+                status = "AUTH_PROMPT_OBSERVED"
+                primary_failure = {
+                    "stage": "authentication",
+                    "code": "auth-prompt-observed",
+                }
+                raise _PassiveStop(
+                    "authentication prompt observed; no bytes sent",
+                    status=status,
+                    primary_failure=primary_failure,
+                )
+            if event.kind is ParserEventKind.UNSAFE_STATE:
+                status = "UNSAFE_STATE"
+                primary_failure = {
+                    "stage": "terminal",
+                    "code": event.reason or "unsafe-state",
+                }
+                raise _PassiveStop(
+                    "unsafe terminal state observed",
+                    status=status,
+                    primary_failure=primary_failure,
+                )
+            if len(events) >= MAX_PASSIVE_EVENTS:
+                status = "BOUNDED_LIMIT"
+                break
+        if status == "BOUNDED_LIMIT":
+            break
+        if active.is_set():
+            status = "CANCELLED"
+            break
+        if parser.prompt_collision:
+            status = "PROMPT_COLLISION"
+            primary_failure = {
+                "stage": "terminal",
+                "code": "prompt-collision",
+                "collision_reason": parser.prompt_collision_reason,
+            }
+            break
+        if parser.buffered_bytes > MAX_PASSIVE_BYTES:
+            status = "BOUNDED_LIMIT"
+            primary_failure = {
+                "stage": "terminal",
+                "code": "buffer-limit",
+            }
+            break
+        if stream_offset > MAX_PASSIVE_BYTES:
+            status = "BOUNDED_LIMIT"
+            break
+    if active.is_set() and status == "COMPLETED":
+        status = "CANCELLED"
+    return status, stream_bytes, primary_failure
+
+
+def run_passive_diagnostics(
+    args: Any,
+    *,
+    callbacks: PassiveCallbacks | None = None,
+    cancel_event: threading.Event | None = None,
+    discovery_factory: Callable[[], SerialDiscovery] | None = None,
+    serial_factory: Callable[[str, SerialParameters], Any] | None = None,
+    lease_manager: ConsoleLeaseManager | None = None,
+) -> PassiveDiagnosticResult:
+    """Receive terminal bytes only; the only serial methods used are open/read/close."""
+    if not bool(getattr(args, "operator_confirmed", False)):
+        raise PermissionError("passive diagnostics require operator confirmation")
+    if cleanup_required():
+        raise PermissionError(
+            "previous passive cleanup is unconfirmed; retry cleanup first",
+        )
+    output_root = Path(getattr(args, "output_dir", "console-lab-output"))
+    target = get_target(str(args.target))
+    requested_direction = str(
+        getattr(args, "bluetooth_direction", "unknown"),
+    )
+    manual_bt = bool(getattr(args, "manual_bluetooth_binding", False))
+    duration = float(getattr(args, "duration_seconds", 10.0))
+    duration = min(MAX_DURATION_SECONDS, max(1.0, duration))
+    enumerate_ports = discovery_factory or discover_serial_ports
+    discovery = enumerate_ports()
+    port = _select_passive_port(
+        discovery,
+        str(args.com),
+        manual_bluetooth_binding=manual_bt,
+        requested_direction=requested_direction,
+    )
+    is_bt = port.transport_kind is PortTransportKind.BLUETOOTH_SPP
+    build = LabBuildMetadata.load()
+    build.require_frozen()
+    authorization = issue_authorization(
+        target,
+        com_endpoint=port.port,
+        adapter_identity=port.adapter_identity,
+        ttl_seconds=max(60.0, duration + 60.0),
+        operator_confirmed=True,
+        artifact_sha256=build.artifact_sha256,
+        software_git_sha=build.software_git_sha,
+        binding_mode="manual-bluetooth" if is_bt else "stable-usb",
+        identity_confidence="manual-bound" if is_bt else "stable",
+        bluetooth_direction=requested_direction if is_bt else None,
+        enumerated_bluetooth_direction=(
+            port.bluetooth_direction.value if is_bt else None
+        ),
+    )
+    transport = AuthorizedSerialTransport(
+        authorization,
+        parameters=SerialParameters(),
+        # transport.open() must re-enumerate immediately before opening and
+        # validate the authorization against the fresh device identity.
+        discovery=enumerate_ports,
+        serial_factory=serial_factory,
+    )
+    output_dir = output_root / f"passive-{authorization.experiment_id[:12]}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    parser = ConsolePromptParser(max_response_bytes=MAX_PASSIVE_BYTES)
+    events: list[dict[str, Any]] = []
+    chunks: list[dict[str, Any]] = []
+    transport_opened = False
+    cleanup_status = "NOT_ATTEMPTED"
+    lease = None
+    sensitive_values = tuple(
+        value for value in (
+            port.adapter_identity,
+            port.serial_number,
+            port.location,
+            port.hardware_id,
+            port.bluetooth_name,
+            port.pnp_instance_identity,
+            port.remote_bluetooth_identity,
+        ) if value
+    )
+    primary_failure: dict[str, Any] | None = None
+    error: str | None = None
+    redactor = _LineRedactor(sensitive_values)
+    status = "COMPLETED"
+    stream_bytes = 0
+    active = threading.Event() if cancel_event is None else cancel_event
+    opened_at = time.monotonic()
+
+    try:
+        manager = lease_manager or default_lease_manager()
+        lease = manager.acquire(
+            port.adapter_identity,
+            "passive-terminal-diagnostic",
+            endpoint=port.port,
+        )
+        authorization.authorize_open(transport)
+        transport.open()
+        transport_opened = True
+        opened_at = time.monotonic()
+        if callbacks and callbacks.on_status:
+            callbacks.on_status(
+                "passive: transport OPENED; receive-only (no bytes will be sent)",
+            )
+        status, stream_bytes, primary_failure = _receive_passive_stream(
+            transport,
+            authorization,
+            parser,
+            redactor,
+            duration=duration,
+            opened_at=opened_at,
+            active=active,
+            callbacks=callbacks,
+            chunks=chunks,
+            events=events,
+        )
+    except _PassiveStop as exc:
+        if exc.status:
+            status = exc.status
+        if exc.primary_failure is not None:
+            primary_failure = exc.primary_failure
+        error = str(exc)
+    except LabSerialError as exc:
+        status = "OPEN_FAILED" if not transport_opened else "READ_FAILED"
+        primary_failure = {
+            "stage": exc.stage,
+            "code": exc.code,
+            "exception_type": exc.exception_type,
+            "os_error_type": exc.os_error_type,
+            "winerror": exc.winerror,
+            "errno": exc.errno,
+        }
+        error = f"{exc.stage}:{exc.code}"
+    except Exception as exc:
+        status = "FAILED" if transport_opened else "OPEN_FAILED"
+        primary_failure = {
+            "stage": "transport" if not transport_opened else "receive",
+            "code": getattr(exc, "code", type(exc).__name__),
+            "exception_type": type(exc).__name__,
+        }
+        error = f"{primary_failure['stage']}:{primary_failure['code']}"
+    finally:
+        tail_preview = redactor.flush()
+        if tail_preview and callbacks and callbacks.on_event:
+            callbacks.on_event(f"[RX tail] {tail_preview}")
+        try:
+            transport.close()
+            if lease is not None:
+                lease.release()
+            cleanup_status = "RELEASED"
+        except Exception as exc:
+            cleanup_status = "CLEANUP_REQUIRED"
+            primary_failure = primary_failure or {
+                "stage": "cleanup",
+                "code": "cleanup-failed",
+                "exception_type": type(exc).__name__,
+            }
+            status = "CLEANUP_REQUIRED"
+            if lease is not None:
+                _retain_cleanup(
+                    _PassiveCleanupHandle(transport, lease, authorization),
+                )
+        finally:
+            authorization.cancel()
+        duration_actual = round(time.monotonic() - opened_at, 6)
+
+    stream_bytes = sum(int(item["length"]) for item in chunks)
+    _clamp_preview_budget(chunks, events)
+    report_path, summary_path, events_path, _ = _write_passive_artifacts(
+        output_dir,
+        status=status,
+        error=error,
+        port=port,
+        is_bt=is_bt,
+        requested_direction=requested_direction,
+        transport_opened=transport_opened,
+        duration_actual=duration_actual,
+        cleanup_status=cleanup_status,
+        authorization=authorization,
+        build=build,
+        chunks=chunks,
+        events=events,
+        stream_bytes=stream_bytes,
+        parser=parser,
+        duration=duration,
+        primary_failure=primary_failure,
+    )
     result = PassiveDiagnosticResult(
         status=status,
         output_dir=output_dir,
@@ -653,12 +766,24 @@ def run_passive_diagnostics(
         events=events,
         chunks=chunks,
     )
-    result.zip_path = export_passive_zip(result)
+    try:
+        result.zip_path = export_passive_zip(result)
+    except OSError:
+        result.zip_path = None
     return result
 
 
 class _PassiveStop(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: str | None = None,
+        primary_failure: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.primary_failure = primary_failure
 
 
 def _event_record(
@@ -668,7 +793,6 @@ def _event_record(
     chunk_index: int,
     stream_offset: int,
     opened_at: float,
-    identity: str | None,
 ) -> dict[str, Any]:
     kind = event.kind.value
     preview = _structure_preview(event.output) if event.output else ""
@@ -682,9 +806,7 @@ def _event_record(
     }
     if event.prompt is not None:
         record.update({
-            "prompt_identity_token": _identity_token(
-                event.prompt, event.mode.value if event.mode else None,
-            ),
+            "prompt_identity_token": prompt_identity_token(event.prompt, event.mode),
             "prompt_mode": event.mode.value if event.mode else None,
             "prompt_candidate_index": index,
             "line_terminated": event.line_terminated,

@@ -28,6 +28,7 @@ from .parser import (
     _SWITCH_PROMPT,
     AuthPromptKind,
     PromptMode,
+    _auth_kind,
     _startup_prefix,
     prompt_identity_token,
     sanitize_console_text,
@@ -238,12 +239,6 @@ def _analyze(text: str, metadata: _Meta) -> InitialSyncResult:
 
     if _INITIAL_DIALOG.search(text):
         return _failed("initial-configuration-dialog", metadata)
-    if _CONFIG_PROMPT.search(text):
-        return _failed("configuration-mode", metadata)
-    if _ROMMON_PROMPT.search(text):
-        return _failed("bootloader-rommon", metadata)
-    if _SWITCH_PROMPT.search(text):
-        return _failed("switch-boot-prompt", metadata)
 
     nonempty = [(index, line.strip()) for index, line in enumerate(
         text.splitlines(),
@@ -256,7 +251,19 @@ def _analyze(text: str, metadata: _Meta) -> InitialSyncResult:
     history: list[str] = []
     saw_echo = False
     auth_prompts: list[AuthPromptKind] = []
+    banner_lines = 0
     for _, line in nonempty:
+        if _CONFIG_PROMPT.fullmatch(line):
+            return _failed("configuration-mode", metadata)
+        if _ROMMON_PROMPT.fullmatch(line):
+            return _failed("bootloader-rommon", metadata)
+        if _SWITCH_PROMPT.fullmatch(line):
+            return _failed("switch-boot-prompt", metadata)
+        if line.casefold() == "user access verification":
+            banner_lines += 1
+            if banner_lines > 1:
+                return _failed("unknown-initial-output", metadata)
+            continue
         auth = _AUTH_PROMPT.fullmatch(line)
         if auth is not None:
             auth_prompts.append(_auth_kind(auth.group("label")))
@@ -300,17 +307,21 @@ def _analyze(text: str, metadata: _Meta) -> InitialSyncResult:
     if auth_prompts:
         if prompts or errors or saw_echo or len(auth_prompts) != 1:
             return _failed("authentication-conflict", metadata)
+        if banner_lines and nonempty[0][1].casefold() != "user access verification":
+            return _failed("unknown-initial-output", metadata)
         return _result(
             SyncStatus.AUTH_PROMPT,
             metadata,
             auth_prompt=auth_prompts[0],
         )
+    if banner_lines:
+        return _failed("unknown-initial-output", metadata)
     if not prompts:
         return _failed("no-safe-prompt", metadata)
     if len(prompts) > MAX_INITIAL_SYNC_PROMPTS:
         return _failed("excessive-prompt-candidates", metadata)
 
-    identities = {prompt_identity_token(item.prompt, item.mode) for item in prompts}
+    identities = {(item.prompt, item.mode) for item in prompts}
     modes = {item.mode for item in prompts}
     if len(identities) != 1 or len(modes) != 1:
         return _failed("prompt-identity-or-mode-changed", metadata)
@@ -339,7 +350,7 @@ def _analyze(text: str, metadata: _Meta) -> InitialSyncResult:
         mode=final.mode,
         prompt_count=len(prompts),
         prompt_repeats=prompt_repeats,
-        final_prompt_terminated=text.rstrip().endswith(final.prompt),
+        final_prompt_terminated=text.endswith("\n"),
         history_kinds=history_kinds,
         error_classes=tuple(errors),
         command_echo_suspected=saw_echo,
@@ -367,17 +378,6 @@ def _classify_error(line: str) -> str | None:
         if pattern.fullmatch(line):
             return name
     return None
-
-
-def _auth_kind(label: str) -> AuthPromptKind:
-    normalized = label.casefold()
-    if normalized == "username":
-        return AuthPromptKind.USERNAME
-    if normalized == "enable password":
-        return AuthPromptKind.ENABLE_PASSWORD
-    if normalized == "enter password":
-        return AuthPromptKind.PASSWORD
-    return AuthPromptKind.PASSWORD
 
 
 def _failed(reason: str, metadata: _Meta) -> InitialSyncResult:

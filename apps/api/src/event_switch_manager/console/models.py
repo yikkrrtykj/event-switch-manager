@@ -303,6 +303,45 @@ def compute_evidence_fingerprint(evidence: ConsoleEvidence) -> str:
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
+_ALLOWED_SHOW_COMMANDS = frozenset({
+    "show version",
+    "show inventory",
+    "show interfaces status",
+    "show switch",
+    "show license",
+    "show boot",
+    "show file systems",
+})
+
+
+def _is_safe_readonly_command(command: str) -> bool:
+    if not isinstance(command, str):
+        return False
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in command):
+        return False
+    return command in _ALLOWED_SHOW_COMMANDS
+
+
+def _validate_evidence_invariants(
+    *,
+    source: ConsoleSource,
+    observation_source: ConsoleSource,
+    lab_provenance: LabProvenance | None,
+    query_results: tuple[ConsoleQueryResult, ...],
+    unsupported_queries: tuple[ConsoleQuery, ...],
+) -> None:
+    if source is ConsoleSource.LIVE_DEVICE or observation_source is ConsoleSource.LIVE_DEVICE:
+        raise ConsoleEvidenceRejected("live-device-evidence-disabled")
+    if source is ConsoleSource.AUTHORIZED_LIVE_LAB and lab_provenance is None:
+        raise ConsoleEvidenceRejected("authorized-live-lab-evidence-requires-provenance")
+    if lab_provenance is not None and source is not ConsoleSource.AUTHORIZED_LIVE_LAB:
+        raise ConsoleEvidenceRejected("lab-provenance-requires-authorized-live-source")
+    if any(not _is_safe_readonly_command(result.command) for result in query_results):
+        raise ConsoleEvidenceRejected("non-read-only-query-in-evidence")
+    if len(set(unsupported_queries)) != len(unsupported_queries):
+        raise ConsoleEvidenceRejected("duplicate-unsupported-query")
+
+
 def build_evidence(
     observation: ConsoleObservation,
     query_results: tuple[ConsoleQueryResult, ...],
@@ -317,19 +356,13 @@ def build_evidence(
     accepted only when an explicit lab provenance envelope is supplied; it is
     still not hardware verification or deployment approval.
     """
-    if observation.source is ConsoleSource.LIVE_DEVICE:
-        raise ConsoleEvidenceRejected("live-device-evidence-disabled")
-    if (
-        observation.source is ConsoleSource.AUTHORIZED_LIVE_LAB
-        and lab_provenance is None
-    ):
-        raise ConsoleEvidenceRejected("authorized-live-lab-evidence-requires-provenance")
-    if lab_provenance is not None and observation.source is not ConsoleSource.AUTHORIZED_LIVE_LAB:
-        raise ConsoleEvidenceRejected("lab-provenance-requires-authorized-live-source")
-    if any(not result.command.startswith("show ") for result in query_results):
-        raise ConsoleEvidenceRejected("non-read-only-query-in-evidence")
-    if len(set(unsupported_queries)) != len(unsupported_queries):
-        raise ConsoleEvidenceRejected("duplicate-unsupported-query")
+    _validate_evidence_invariants(
+        source=observation.source,
+        observation_source=observation.source,
+        lab_provenance=lab_provenance,
+        query_results=query_results,
+        unsupported_queries=unsupported_queries,
+    )
     evidence = ConsoleEvidence(
         observation=observation,
         source=observation.source,
@@ -347,7 +380,17 @@ def build_evidence(
 
 
 def verify_evidence(evidence: ConsoleEvidence) -> bool:
-    """Recompute a fingerprint and re-check source/completeness consistency."""
+    """Recompute a fingerprint and re-check source, command and invariant consistency."""
+    try:
+        _validate_evidence_invariants(
+            source=evidence.source,
+            observation_source=evidence.observation.source,
+            lab_provenance=evidence.lab_provenance,
+            query_results=evidence.query_results,
+            unsupported_queries=evidence.unsupported_queries,
+        )
+    except ConsoleEvidenceRejected:
+        return False
     return bool(
         evidence.source is evidence.observation.source
         and evidence.completeness is evidence.observation.completeness

@@ -126,3 +126,71 @@ def test_non_text_input_is_rejected() -> None:
     parser = ConsolePromptParser()
     with pytest.raises(TypeError):
         parser.feed(b"bytes")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_reason"),
+    [
+        ("R1(config)#\n--More--\n", "configuration-mode"),
+        ("rommon >\nPassword: ", "bootloader-rommon"),
+        ("switch:\nPress RETURN to get started.\n", "switch-boot-prompt"),
+        (
+            "Would you like to enter the initial configuration dialog? [yes/no]:\nPassword: ",
+            "initial-configuration-dialog",
+        ),
+    ],
+)
+def test_unsafe_state_preempts_pagination_auth_and_startup(
+    tail: str, expected_reason: str,
+) -> None:
+    parser = ConsolePromptParser()
+    events = parser.feed(tail)
+    assert any(
+        e.kind is ParserEventKind.UNSAFE_STATE and e.reason == expected_reason
+        for e in events
+    )
+
+
+def test_prompt_before_auth_prompt_emits_unsafe_state() -> None:
+    parser = ConsolePromptParser()
+    events = parser.feed("R1#\nPassword: ")
+    assert _kinds(events) == [ParserEventKind.UNSAFE_STATE]
+    assert events[0].reason == "prompt-before-auth-prompt"
+
+
+def test_backspace_stops_at_newline_in_sanitizer_and_parser() -> None:
+    assert sanitize_console_text("line1\n\bline2") == "line1\nline2"
+    parser = ConsolePromptParser()
+    events = parser.feed("line1\n\bline2\nR1#")
+    assert _kinds(events) == [ParserEventKind.OUTPUT, ParserEventKind.PROMPT]
+    assert events[0].output == "line1\nline2\n"
+
+
+def test_vt100_charset_csi_crlf_abort_and_double_esc_osc() -> None:
+    assert sanitize_console_text("\x1b(Bhello") == "hello"
+    assert sanitize_console_text("\x1b[31\r\nhello") == "\nhello"
+    parser = ConsolePromptParser()
+    events = parser.feed("\x1b]0;title\x1b\x1b\\R1>")
+    assert _kinds(events) == [ParserEventKind.PROMPT]
+    assert events[0].prompt == "R1>"
+
+
+def test_expanded_command_error_detection() -> None:
+    assert command_error_present("% Unrecognized command")
+    assert command_error_present("% Command authorization failed.")
+    assert command_error_present("% Access denied")
+
+
+def test_parser_215kb_non_prompt_stream_stays_fast() -> None:
+    import time
+
+    parser = ConsolePromptParser()
+    line = "interface GigabitEthernet1/0/1 description normal operational traffic\n"
+    payload = line * ((215 * 1024) // len(line))
+    started = time.monotonic()
+    for offset in range(0, len(payload), 1024):
+        assert parser.feed(payload[offset:offset + 1024]) == ()
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    events = parser.feed("R1#\n")
+    assert events[-1].kind is ParserEventKind.PROMPT

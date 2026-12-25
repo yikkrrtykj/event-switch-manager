@@ -647,6 +647,7 @@ def test_cli_cleanup_retention_blocks_new_session_and_retries(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -1492,6 +1493,7 @@ def test_operator_cancel_is_distinguished_from_internal_failure(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -2027,6 +2029,7 @@ def test_run_experiment_happy_path_is_wired_without_hardware(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -2115,6 +2118,7 @@ def test_run_experiment_retains_identity_conflict_evidence(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -2196,6 +2200,7 @@ def test_run_experiment_bluetooth_manual_binding_happy_path(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -2554,6 +2559,7 @@ def test_startup_readiness_to_c1000_queries_complete(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -2747,6 +2753,7 @@ def test_late_data_during_final_review_cannot_be_success(
             self,
             session: ConsoleSession,
             *,
+            cancel_event: Any = None,
             expected_pid: str,
             expected_release: str,
             query_hook: Any,
@@ -3126,3 +3133,190 @@ def test_lab_adapter_expected_identity_mismatch_stops_before_optional_queries() 
     assert partial_observation.exact_pid == "WS-C2960X-24TS-L"
     assert partial_observation.completeness is ObservationCompleteness.PARTIAL
     assert len(partial_results) == 2
+
+
+def test_live_completion_policy_uses_max_timestamp_and_resets() -> None:
+    import time
+
+    from event_switch_manager.lab_runner.completion import LiveCompletionPolicy
+
+    policy = LiveCompletionPolicy(quiet_seconds=0.05)
+    policy.candidate_seen()
+    time.sleep(0.03)
+    policy.observe_chunk("   ")
+    assert policy.candidate_ready() is False
+    time.sleep(0.06)
+    assert policy.candidate_ready() is True
+    policy.reset()
+    assert policy.candidate_ready() is False
+    assert policy.chunk_count == 0
+
+
+def test_lab_authorization_rejects_unknown_bt_direction_and_invalid_binds() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    port = _bluetooth_discovery().ports[0]
+    with pytest.raises(LabAuthorizationError, match="direction"):
+        issue_authorization(
+            get_target("2960x"),
+            com_endpoint=port.port,
+            adapter_identity=port.adapter_identity,
+            ttl_seconds=60,
+            operator_confirmed=True,
+            binding_mode="manual-bluetooth",
+            identity_confidence="manual-bound",
+            bluetooth_direction="unknown",
+        )
+
+    usb_port = _port()
+    auth = issue_authorization(
+        get_target("2960x"),
+        com_endpoint=usb_port.port,
+        adapter_identity=usb_port.adapter_identity,
+        ttl_seconds=60,
+        operator_confirmed=True,
+    )
+    fake_transport = type("T", (), {"authorization": auth})()
+    with pytest.raises(LabAuthorizationError, match="before consuming"):
+        auth.bind_transport(fake_transport)
+    auth.consume_for_open(usb_port)
+    other_transport = type("T", (), {"authorization": object()})()
+    with pytest.raises(LabAuthorizationError, match="not bound"):
+        auth.bind_transport(other_transport)
+    auth.bind_transport(fake_transport)
+    with pytest.raises(LabAuthorizationError, match="already bound"):
+        auth.bind_transport(fake_transport)
+
+    # Monotonic expiry triggers even if wall-clock expires_at is still in future.
+    expired = issue_authorization(
+        get_target("2960x"),
+        com_endpoint=usb_port.port,
+        adapter_identity=usb_port.adapter_identity,
+        ttl_seconds=60,
+        operator_confirmed=True,
+    )
+    object.__setattr__(expired, "expires_at", datetime.now(UTC) + timedelta(minutes=10))
+    object.__setattr__(expired, "_expires_monotonic", 0.0)
+    with pytest.raises(LabAuthorizationError, match="expired"):
+        expired.check_active()
+
+
+def test_build_metadata_rejects_invalid_sha_and_non_dict_json(tmp_path: Path) -> None:
+    from event_switch_manager.lab_runner.reporting import ArtifactIdentityError
+
+    exe = tmp_path / "ConsoleLab.exe"
+    exe.write_bytes(b"binary")
+    record = tmp_path / "EventSwitchManager-ConsoleLab-build-record.json"
+    record.write_text(
+        '{"executable_sha256":"not-hex","git_sha":"' + "a" * 40 + '"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ArtifactIdentityError):
+        LabBuildMetadata.load(exe)
+    record.write_text('["not-a-dict"]', encoding="utf-8")
+    with pytest.raises(ArtifactIdentityError):
+        LabBuildMetadata.load(exe)
+
+
+def test_verify_report_fingerprint_accepts_in_memory_payload(tmp_path: Path) -> None:
+    from event_switch_manager.lab_runner.reporting import (
+        LabReportWriter,
+        verify_report_fingerprint,
+    )
+
+    port = _port()
+    discovery = _discovery(port)
+    target = get_target("2960x")
+    auth = issue_authorization(
+        target,
+        com_endpoint=port.port,
+        adapter_identity=port.adapter_identity,
+        ttl_seconds=60,
+        operator_confirmed=True,
+    )
+    writer = LabReportWriter(
+        tmp_path,
+        build=LabBuildMetadata("a" * 40, "b" * 64, "test", True, True),
+        authorization=auth,
+        target=target,
+        discovery=discovery,
+        port=port,
+    )
+    payload = writer.build_payload(
+        evidence=None,
+        connection={"status": "OPEN_FAILED", "opened": False},
+        cleanup_status="RELEASED",
+        operator_confirmations=0,
+        error="test",
+    )
+    assert "_fingerprint_input" in payload
+    assert verify_report_fingerprint(payload) is True
+
+
+def test_cli_confirm_require_yes_rejects_y(monkeypatch: pytest.MonkeyPatch) -> None:
+    from event_switch_manager.lab_runner import cli as lab_cli
+
+    monkeypatch.setattr(lab_cli, "_read_prompt", lambda *_a, **_k: "y")
+    assert lab_cli._confirm("prompt", require_yes=True) is False
+    assert lab_cli._confirm("prompt", require_yes=False) is True
+    monkeypatch.setattr(lab_cli, "_read_prompt", lambda *_a, **_k: "YES")
+    assert lab_cli._confirm("prompt", require_yes=True) is True
+
+
+def test_gui_redact_log_covers_colon_mac_and_ambiguous_identity() -> None:
+    from event_switch_manager.lab_runner.gui import redact_gui_log
+
+    redacted = redact_gui_log("mac=aa:bb:cc:dd:ee:ff identity=ambiguous:PCI\\VEN_1234")
+    assert "aa:bb:cc:dd:ee:ff" not in redacted
+    assert "VEN_1234" not in redacted
+    assert "<mac>" in redacted
+    assert "identity=ambiguous:<id>" in redacted
+
+
+def test_smoke_console_lab_manifest_and_zip_checks(tmp_path: Path) -> None:
+    import importlib.util
+
+    smoke_path = (
+        Path(__file__).resolve().parents[1]
+        / "packaging" / "console_lab" / "smoke_console_lab.py"
+    )
+    spec = importlib.util.spec_from_file_location("smoke_console_lab", smoke_path)
+    assert spec is not None and spec.loader is not None
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    manifest = pkg / "DEPENDENCIES-SHA256SUMS.txt"
+    manifest.write_text("", encoding="utf-8")
+    checks: list[str] = []
+    errors: list[str] = []
+    smoke._check_manifest(pkg, checks, errors)
+    assert "dependency-manifest-empty" in errors
+
+    manifest.write_text("0" * 64 + "  ../escape.txt\n", encoding="utf-8")
+    errors = []
+    smoke._check_manifest(pkg, checks, errors)
+    assert any(err.startswith("dependency-manifest-traversal:") for err in errors)
+
+    tracked = pkg / "tracked.bin"
+    tracked.write_bytes(b"ok")
+    extra = pkg / "unlisted.bin"
+    extra.write_bytes(b"extra")
+    manifest.write_text(f"{smoke._sha256(tracked)}  tracked.bin\n", encoding="utf-8")
+    errors = []
+    smoke._check_manifest(pkg, checks, errors)
+    assert "dependency-manifest-file-set-mismatch" in errors
+
+    internal_bad = pkg / "_internal" / "extra.zip"
+    internal_bad.parent.mkdir()
+    internal_bad.write_bytes(b"zip")
+    errors = []
+    smoke._check_layout(
+        pkg,
+        pkg / "EventSwitchManager-ConsoleLab.exe",
+        pkg / "EventSwitchManager-ConsoleLab-CLI.exe",
+        [],
+        errors,
+    )
+    assert "nested-zip-present" in errors

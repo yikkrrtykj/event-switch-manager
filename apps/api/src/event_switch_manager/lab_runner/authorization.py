@@ -49,6 +49,7 @@ class LabAuthorization:
     _cancelled: bool = field(default=False, init=False)
     _bound_transport: object | None = field(default=None, init=False)
     _wake_count: int = field(default=0, init=False)
+    _expires_monotonic: float = field(default=0.0, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     _IMMUTABLE = frozenset({
@@ -59,6 +60,10 @@ class LabAuthorization:
         "enumerated_bluetooth_direction",
     })
 
+    def __post_init__(self) -> None:
+        ttl = (self.expires_at - datetime.now(UTC)).total_seconds()
+        object.__setattr__(self, "_expires_monotonic", time.monotonic() + ttl)
+
     def __setattr__(self, name: str, value: object) -> None:
         if name in self._IMMUTABLE and hasattr(self, name):
             raise AttributeError(f"lab authorization field {name} is immutable")
@@ -66,11 +71,13 @@ class LabAuthorization:
 
     @property
     def consumed(self) -> bool:
-        return self._consumed
+        with self._lock:
+            return self._consumed
 
     @property
     def cancelled(self) -> bool:
-        return self._cancelled
+        with self._lock:
+            return self._cancelled
 
     @property
     def digest(self) -> str:
@@ -95,18 +102,27 @@ class LabAuthorization:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def _is_expired_unlocked(self) -> bool:
+        return (
+            time.monotonic() >= self._expires_monotonic
+            or datetime.now(UTC) >= self.expires_at
+        )
+
     def _ensure_valid(self) -> None:
         canonical = LAB_TARGETS.get(self.target.key)
         if canonical != self.target or self.allowed_queries != canonical.allowed_queries:
             raise LabAuthorizationError("lab target or query scope is not canonical")
+        if not self.com_endpoint.strip() or not self.adapter_identity.strip():
+            raise LabAuthorizationError("COM endpoint and adapter identity are required")
+        ttl = (self.expires_at - self.issued_at).total_seconds()
+        if not 0 < ttl <= LAB_AUTHORIZATION_TTL_LIMIT_SECONDS:
+            raise LabAuthorizationError("authorization TTL is outside the allowed range")
         if self.binding_mode not in {"stable-usb", "manual-bluetooth"}:
             raise LabAuthorizationError("lab binding mode is not supported")
         if self.binding_mode == "manual-bluetooth":
             if self.identity_confidence != "manual-bound":
                 raise LabAuthorizationError("manual lab binding confidence is invalid")
-            if self.bluetooth_direction not in {
-                "incoming", "outgoing", "unknown",
-            }:
+            if self.bluetooth_direction not in {"incoming", "outgoing"}:
                 raise LabAuthorizationError(
                     "manual Bluetooth binding must pin a direction",
                 )
@@ -117,8 +133,7 @@ class LabAuthorization:
                     "manual Bluetooth binding must record enumerated direction",
                 )
             if (
-                self.bluetooth_direction != "unknown"
-                and self.enumerated_bluetooth_direction != "unknown"
+                self.enumerated_bluetooth_direction != "unknown"
                 and self.bluetooth_direction != self.enumerated_bluetooth_direction
             ):
                 raise LabAuthorizationError(
@@ -128,9 +143,12 @@ class LabAuthorization:
             raise LabAuthorizationError("strict lab binding confidence is invalid")
         if not self.operator_confirmed:
             raise LabAuthorizationError("lab authorization requires operator confirmation")
-        if self._cancelled:
+        with self._lock:
+            cancelled = self._cancelled
+            expired = self._is_expired_unlocked()
+        if cancelled:
             raise LabAuthorizationError("lab authorization was cancelled")
-        if datetime.now(UTC) >= self.expires_at:
+        if expired:
             raise LabAuthorizationError("lab authorization has expired")
 
     def authorize_open(self, transport: object) -> None:
@@ -146,8 +164,9 @@ class LabAuthorization:
             raise LabAuthorizationError("COM endpoint does not match authorization")
         if identity != self.adapter_identity:
             raise LabAuthorizationError("adapter identity does not match authorization")
-        if self._consumed:
-            raise LabAuthorizationError("lab authorization was already used")
+        with self._lock:
+            if self._consumed:
+                raise LabAuthorizationError("lab authorization was already used")
 
     def check_port(self, port: SerialPortInfo) -> None:
         self._ensure_valid()
@@ -182,19 +201,28 @@ class LabAuthorization:
                 raise LabAuthorizationError("lab authorization was already used")
             if self._cancelled:
                 raise LabAuthorizationError("lab authorization was cancelled")
-            if datetime.now(UTC) >= self.expires_at:
+            if self._is_expired_unlocked():
                 raise LabAuthorizationError("lab authorization has expired")
             self._consumed = True
             self._bound_transport = None
 
     def bind_transport(self, transport: object) -> None:
-        self._bound_transport = transport
+        with self._lock:
+            if not self._consumed:
+                raise LabAuthorizationError("cannot bind transport before consuming authorization")
+            if self._bound_transport is not None:
+                raise LabAuthorizationError("lab transport is already bound")
+            if getattr(transport, "authorization", None) is not self:
+                raise LabAuthorizationError("transport is not bound to this authorization")
+            self._bound_transport = transport
 
     def check_active(self) -> None:
         self._ensure_valid()
 
     def remaining_seconds(self) -> float | None:
-        return max(0.0, (self.expires_at - datetime.now(UTC)).total_seconds())
+        mono_remaining = self._expires_monotonic - time.monotonic()
+        wall_remaining = (self.expires_at - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(mono_remaining, wall_remaining))
 
     def _check_send(
         self,
@@ -205,16 +233,19 @@ class LabAuthorization:
         consume_wake: bool,
     ) -> None:
         self._ensure_valid()
-        if not self._consumed:
+        with self._lock:
+            consumed = self._consumed
+            transport = self._bound_transport
+        if not consumed:
             raise LabAuthorizationError("live connection was not opened under authorization")
         if len(text.encode("utf-8", errors="replace")) > 512:
             raise LabAuthorizationError("lab send exceeds the authorized bound")
-        if self._bound_transport is None:
+        if transport is None:
             raise LabAuthorizationError("lab transport is not bound")
-        pending = getattr(self._bound_transport, "pending_data", None)
+        pending = getattr(transport, "pending_data", None)
         if callable(pending) and pending():
             raise LabAuthorizationError("late terminal data is pending")
-        if getattr(self._bound_transport, "cleanup_required", False):
+        if getattr(transport, "cleanup_required", False):
             raise LabAuthorizationError("serial cleanup is required")
         if operation in {
             ConsoleSendOperation.USERNAME,
@@ -238,10 +269,11 @@ class LabAuthorization:
                 raise LabAuthorizationError("credential send exceeds the authorized bound")
             return
         if operation is ConsoleSendOperation.WAKE:
-            if text != "\r" or self._wake_count >= 1:
-                raise LabAuthorizationError("only one authorized wake CR is allowed")
-            if consume_wake:
-                self._wake_count += 1
+            with self._lock:
+                if text != "\r" or self._wake_count >= 1:
+                    raise LabAuthorizationError("only one authorized wake CR is allowed")
+                if consume_wake:
+                    self._wake_count += 1
             return
         if query is None:
             raise LabAuthorizationError("query identity is required for this send")
@@ -268,11 +300,13 @@ class LabAuthorization:
 
     def authorize_query(self, query: ConsoleQuery) -> None:
         self._ensure_valid()
-        if not self._consumed:
+        with self._lock:
+            consumed = self._consumed
+            transport = self._bound_transport
+        if not consumed:
             raise LabAuthorizationError("live connection was not opened under authorization")
         if query not in self.allowed_queries:
             raise LabAuthorizationError("query is outside the authorized scope")
-        transport = self._bound_transport
         pending = getattr(transport, "pending_data", None)
         if callable(pending) and pending():
             # Do not accept a candidate completion while bytes are still
@@ -319,7 +353,7 @@ def issue_authorization(
     if binding_mode == "manual-bluetooth":
         if identity_confidence != "manual-bound":
             raise LabAuthorizationError("manual Bluetooth binding requires manual confidence")
-        if bluetooth_direction not in {"incoming", "outgoing", "unknown"}:
+        if bluetooth_direction not in {"incoming", "outgoing"}:
             raise LabAuthorizationError(
                 "manual Bluetooth binding must pin a direction",
             )
@@ -330,8 +364,7 @@ def issue_authorization(
                 "manual Bluetooth binding must record enumerated direction",
             )
         if (
-            bluetooth_direction != "unknown"
-            and enumerated_bluetooth_direction != "unknown"
+            enumerated_bluetooth_direction != "unknown"
             and bluetooth_direction != enumerated_bluetooth_direction
         ):
             raise LabAuthorizationError(

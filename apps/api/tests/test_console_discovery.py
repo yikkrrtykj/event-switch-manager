@@ -203,3 +203,28 @@ def test_live_serial_adapter_is_disabled_and_os_exclusivity_is_not_claimed() -> 
     assert SerialParameters().baudrate == 9600
     with pytest.raises(ValueError):
         SerialParameters(read_timeout_seconds=0)
+
+
+def test_duplicate_adapter_identity_is_case_insensitive_and_preserves_casing() -> None:
+    first = _port(serial_number="ABC123", hwid="USB VID:PID=0403:6001 SER=ABC123")
+    second = _port(
+        device="COM4",
+        serial_number="abc123",
+        hwid="USB VID:PID=0403:6001 SER=abc123",
+    )
+    discovery = discover_serial_ports(lambda: (first, second), platform_name="win32")
+    assert discovery.duplicate_identities == ("usb:0403:6001:ABC123",)
+    assert all(port.duplicate_identity for port in discovery.ports)
+    assert all(port.identity_quality is IdentityQuality.AMBIGUOUS for port in discovery.ports)
+
+
+def test_extended_com_label_and_duplicate_bluetooth_not_bindable() -> None:
+    ext = discover_serial_ports(
+        lambda: (_port(device=r"\\.\COM12"),), platform_name="win32",
+    )
+    assert [port.port for port in ext.ports] == [r"\\.\COM12"]
+    bt_dup = discover_serial_ports(
+        lambda: (_bluetooth_port(device="COM3"), _bluetooth_port(device="COM6")),
+        platform_name="win32",
+    )
+    assert all(not port.bluetooth_bindable for port in bt_dup.ports)

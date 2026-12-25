@@ -4,18 +4,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from event_switch_manager.console.discovery import SerialDiscovery, SerialPortInfo
+from event_switch_manager.console.lease import normalize_endpoint
 from event_switch_manager.console.models import ConsoleEvidence, ConsoleSource
 
 from .authorization import LabAuthorization
 from .targets import LabTarget
 from .transport import lab_serial_safety_flags
+
+_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and _SHA256_HEX.match(value) is not None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> str:
+    digest = hashlib.sha256(data).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return digest
 
 
 def sha256_text(value: str) -> str:
@@ -57,19 +86,35 @@ class LabBuildMetadata:
     @classmethod
     def load(cls, executable: Path | None = None) -> LabBuildMetadata:
         exe = executable or Path(sys.executable)
+        hash_error: OSError | None = None
         try:
             actual_exe_sha = sha256_file(exe)
-        except OSError:
+        except OSError as exc:
             actual_exe_sha = "unknown"
+            hash_error = exc
         record = exe.parent / "EventSwitchManager-ConsoleLab-build-record.json"
         if record.exists():
+            if hash_error is not None or not _is_sha256_hex(actual_exe_sha):
+                raise ArtifactIdentityError(
+                    "running executable SHA-256 could not be computed",
+                ) from hash_error
             try:
                 data = json.loads(record.read_text(encoding="utf-8"))
-                gui_sha = str(data.get("executable_sha256", ""))
-                cli_sha = str(data.get("cli_executable_sha256", ""))
-                if actual_exe_sha == gui_sha:
+                if not isinstance(data, dict):
+                    raise ArtifactIdentityError("build record must be a JSON object")
+                gui_sha = data.get("executable_sha256")
+                cli_sha = data.get("cli_executable_sha256")
+                if not _is_sha256_hex(gui_sha):
+                    raise ArtifactIdentityError(
+                        "build record executable_sha256 is invalid",
+                    )
+                if cli_sha is not None and cli_sha != "" and not _is_sha256_hex(cli_sha):
+                    raise ArtifactIdentityError(
+                        "build record cli_executable_sha256 is invalid",
+                    )
+                if actual_exe_sha.casefold() == str(gui_sha).casefold():
                     entrypoint = "gui"
-                elif cli_sha and actual_exe_sha == cli_sha:
+                elif cli_sha and actual_exe_sha.casefold() == str(cli_sha).casefold():
                     entrypoint = "cli"
                 else:
                     raise ArtifactIdentityError(
@@ -88,6 +133,8 @@ class LabBuildMetadata:
                     identity_verified=True,
                     entrypoint=entrypoint,
                 )
+            except ArtifactIdentityError:
+                raise
             except (OSError, ValueError) as exc:
                 raise ArtifactIdentityError("build record is unreadable") from exc
         return cls(
@@ -357,7 +404,7 @@ class LabReportWriter:
         }
         fingerprint_payload = {
             key: value for key, value in payload.items()
-            if key not in {"generated_at", "report_fingerprint"}
+            if key not in {"generated_at", "report_fingerprint", "_fingerprint_input"}
         }
         fingerprint_input = canonical_json(fingerprint_payload)
         payload["report_fingerprint"] = sha256_text(fingerprint_input)
@@ -391,18 +438,20 @@ class LabReportWriter:
         fingerprint_input_path = self.output_dir / "console-lab-report-fingerprint-input.json"
         summary_path = self.output_dir / "console-lab-summary.txt"
         sums_path = self.output_dir / "SHA256SUMS"
-        fingerprint_input = str(payload.pop("_fingerprint_input"))
-        fingerprint_input_path.write_text(fingerprint_input, encoding="utf-8")
-        report_text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
-        report_path.write_text(report_text + "\n", encoding="utf-8")
-        summary = self._summary_text(payload)
-        summary_path.write_text(summary, encoding="utf-8")
+        fingerprint_input_bytes = str(payload.pop("_fingerprint_input")).encode("utf-8")
+        report_bytes = (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        summary_bytes = self._summary_text(payload).encode("utf-8")
+        fp_sha = _atomic_write_bytes(fingerprint_input_path, fingerprint_input_bytes)
+        report_sha = _atomic_write_bytes(report_path, report_bytes)
+        summary_sha = _atomic_write_bytes(summary_path, summary_bytes)
         sums = (
-            f"{sha256_file(report_path)}  console-lab-report.json\n"
-            f"{sha256_file(fingerprint_input_path)}  console-lab-report-fingerprint-input.json\n"
-            f"{sha256_file(summary_path)}  console-lab-summary.txt\n"
+            f"{report_sha}  console-lab-report.json\n"
+            f"{fp_sha}  console-lab-report-fingerprint-input.json\n"
+            f"{summary_sha}  console-lab-summary.txt\n"
         )
-        sums_path.write_text(sums, encoding="utf-8")
+        _atomic_write_bytes(sums_path, sums.encode("utf-8"))
         return payload
 
     def _summary_text(self, payload: dict[str, Any]) -> str:
@@ -424,7 +473,6 @@ class LabReportWriter:
             f"部署许可: {payload['evidence']['deployment_approved']}",
             f"报告指纹: {payload['report_fingerprint']}",
             f"实验 verdict: {payload['outcome']['experiment_verdict']}",
-            f"连接状态: {payload['outcome']['connection_status']}",
             "",
             "报告仅包含脱敏摘要，不包含完整未脱敏 transcript。",
             "report fingerprint 只作内容完整性检查，不是真实性签名。",
@@ -455,7 +503,8 @@ def validate_lab_provenance(
         provenance.target == target.key,
         provenance.expected_pid == target.expected_pid,
         provenance.expected_release == target.expected_release,
-        provenance.com_endpoint.casefold() == authorization.com_endpoint.casefold(),
+        normalize_endpoint(provenance.com_endpoint)
+        == normalize_endpoint(authorization.com_endpoint),
         provenance.adapter_identity_sha256 == sha256_text(authorization.adapter_identity),
         provenance.artifact_sha256 == authorization.artifact_sha256,
         provenance.software_git_sha == authorization.software_git_sha,
@@ -487,7 +536,7 @@ def verify_report_fingerprint(payload: dict[str, Any]) -> bool:
         return False
     fingerprint_payload = {
         key: value for key, value in payload.items()
-        if key not in {"generated_at", "report_fingerprint"}
+        if key not in {"generated_at", "report_fingerprint", "_fingerprint_input"}
     }
     return supplied == sha256_text(canonical_json(fingerprint_payload))
 
