@@ -78,6 +78,7 @@ from .telemetry_cli_candidates import (
     TelemetryCandidate,
     TelemetryCandidateDocument,
     TelemetryCandidateValidation,
+    TelemetryDocumentSafety,
     TelemetryValidationReport,
 )
 from .telemetry_cli_candidates import (
@@ -89,7 +90,11 @@ from .telemetry_cli_candidates import (
 from .telemetry_cli_candidates import (
     _report_fingerprint as _telemetry_report_fingerprint,
 )
-from .telemetry_intent import DhcpRelayBoundarySummary, TelemetryIntent
+from .telemetry_intent import (
+    DhcpRelayBoundarySummary,
+    TelemetryIntent,
+    telemetry_intent_fingerprint,
+)
 from .types import Record
 
 REVIEW_BUNDLE_CONTRACT_ID: Literal[
@@ -837,17 +842,37 @@ def build_cisco_review_bundle(
         and telemetry_report is not None
     ):
         if (
-            telemetry_intent.assignment_id != assignment_id
+            telemetry_intent.event_id != event_id
+            or telemetry_intent.assignment_id != assignment_id
             or telemetry_document.assignment_id != assignment_id
             or telemetry_report.assignment_id != assignment_id
             or telemetry_intent.revision_id != revision.id
+            or telemetry_intent.revision_number != revision.number
             or telemetry_document.source.revision_uuid != revision.id
+            or telemetry_document.source.revision_number != revision.number
             or telemetry_report.source.revision_uuid != revision.id
+            or telemetry_report.source.revision_number != revision.number
             or telemetry_intent.revision_hash != revision.content_hash
             or telemetry_document.source.revision_hash != revision.content_hash
             or telemetry_report.source.revision_hash != revision.content_hash
+            or telemetry_document.source.telemetry_intent_fingerprint
+            != telemetry_intent.intent_fingerprint
+            or telemetry_report.source.telemetry_intent_fingerprint
+            != telemetry_intent.intent_fingerprint
         ):
             raise ReviewBundleError("review-bundle-telemetry-binding-mismatch")
+        if (
+            telemetry_intent.intent_fingerprint
+            != telemetry_intent_fingerprint(telemetry_intent)
+        ):
+            raise ReviewBundleError(
+                "review-bundle-telemetry-intent-fingerprint-mismatch",
+            )
+        if (
+            telemetry_document.safety != TelemetryDocumentSafety()
+            or telemetry_report.safety != TelemetryDocumentSafety()
+        ):
+            raise ReviewBundleError("review-bundle-telemetry-safety-mismatch")
         if (
             telemetry_document.source.evidence_registry_id
             != telemetry_report.source.evidence_registry_id

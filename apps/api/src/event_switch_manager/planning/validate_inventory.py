@@ -22,6 +22,7 @@ def _valid_unicast_ipv4(address: IPv4Address) -> bool:
         address.is_unspecified
         or address.is_multicast
         or address.is_loopback
+        or address.is_link_local
         or address.is_reserved
         or address == _LIMITED_BROADCAST
     )

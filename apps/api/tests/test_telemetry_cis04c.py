@@ -16,18 +16,38 @@ from test_event_plans import API, ORIGIN
 
 from event_switch_manager.app import create_app
 from event_switch_manager.planning.checks import validate_plan
+from event_switch_manager.planning.cisco_review_bundle import (
+    ReviewBundleError,
+    build_cisco_review_bundle,
+)
 from event_switch_manager.planning.config_assembly import (
     AssemblyApplicability,
     AssemblySectionStatus,
     ConfigurationAssembly,
 )
+from event_switch_manager.planning.layer2_cli_candidates import (
+    L2CliCandidateDocument,
+)
+from event_switch_manager.planning.layer2_cli_validation import (
+    ValidationReport as L2ValidationReport,
+)
 from event_switch_manager.planning.layer2_intent import build_layer2_intent
+from event_switch_manager.planning.layer3_cli_candidates import (
+    L3CandidateDocument,
+)
+from event_switch_manager.planning.layer3_cli_validation import L3ValidationReport
+from event_switch_manager.planning.management_cli_candidates import (
+    ManagementCandidateDocument,
+    ManagementValidationReport,
+)
 from event_switch_manager.planning.plan import EventPlan, PlanRevision, canonical_plan, plan_hash
 from event_switch_manager.planning.telemetry_cli_candidates import (
     TELEMETRY_RENDER_CONTRACT_ID,
     TELEMETRY_VALIDATION_CONTRACT_ID,
     TelemetryCandidateDocument,
+    TelemetryDocumentSafety,
     TelemetryRenderError,
+    TelemetryValidationReport,
     _document_fingerprint,
     build_telemetry_cli_candidates,
     validate_telemetry_candidates,
@@ -42,6 +62,7 @@ from event_switch_manager.planning.telemetry_command_evidence import (
 )
 from event_switch_manager.planning.telemetry_intent import (
     TELEMETRY_INTENT_CONTRACT_ID,
+    TelemetryIntent,
     build_telemetry_intent,
 )
 from event_switch_manager.settings import Settings
@@ -179,7 +200,7 @@ def test_validation_rejects_cross_event_credentials_and_invalid_ips() -> None:
     _core(plan)["telemetry"]["snmp"]["credential_reference"] = (
         f"credref:{other_event}:snmpv3"
     )
-    _core(plan)["telemetry"]["syslog"]["servers"] = ["224.0.0.1", "127.0.0.1"]
+    _core(plan)["telemetry"]["syslog"]["servers"] = ["224.0.0.1", "127.0.0.1", "169.254.1.1"]
     _core(plan)["telemetry"]["ntp"]["servers"] = ["192.168.10.52", "192.168.10.52"]
     _core(plan)["telemetry"]["ntp"]["authentication_required"] = True
     _core(plan)["telemetry"]["ntp"]["credential_reference"] = None
@@ -422,3 +443,104 @@ def test_assembly_and_review_bundle_integrate_telemetry_and_issue30_boundary(
     assert unsupported_section.applicability is AssemblyApplicability.NOT_IMPLEMENTED
     assert unsupported_section.status is AssemblySectionStatus.NOT_IMPLEMENTED
     assert unsupported_assembly.completeness.not_implemented_sections == 1
+
+
+def test_review_bundle_rejects_tampered_telemetry_intent_and_safety(
+    client: TestClient,
+) -> None:
+    event_id = _event(client, "Bundle Telemetry Tamper")
+    plan = _planned_telemetry_plan(event_id, with_relay=True)
+    saved = _save(client, event_id, plan)
+    assignment_id = _core(plan)["id"]
+    base = _base_url(event_id, saved["id"], assignment_id)
+    revision = _revision_from_saved(saved)
+
+    l2_doc = L2CliCandidateDocument.model_validate(
+        client.get(base + "/l2-cli-candidates").json(),
+    )
+    l2_report = L2ValidationReport.model_validate(
+        client.get(base + "/l2-cli-validation").json(),
+    )
+    l3_doc = L3CandidateDocument.model_validate(
+        client.get(base + "/l3-cli-candidates").json(),
+    )
+    l3_report = L3ValidationReport.model_validate(
+        client.get(base + "/l3-cli-validation").json(),
+    )
+    mgmt_doc = ManagementCandidateDocument.model_validate(
+        client.get(base + "/management-cli-candidates").json(),
+    )
+    mgmt_report = ManagementValidationReport.model_validate(
+        client.get(base + "/management-cli-validation").json(),
+    )
+    tel_intent = TelemetryIntent.model_validate(
+        client.get(base + "/telemetry-intent").json(),
+    )
+    tel_doc = TelemetryCandidateDocument.model_validate(
+        client.get(base + "/telemetry-cli-candidates").json(),
+    )
+    tel_report = TelemetryValidationReport.model_validate(
+        client.get(base + "/telemetry-cli-validation").json(),
+    )
+    assembly = ConfigurationAssembly.model_validate(
+        client.get(base + "/config-assembly-preview").json(),
+    )
+
+    def build_with(
+        *,
+        intent: TelemetryIntent = tel_intent,
+        document: TelemetryCandidateDocument = tel_doc,
+        report: TelemetryValidationReport = tel_report,
+    ) -> Any:
+        return build_cisco_review_bundle(
+            event_id=UUID(event_id),
+            event_name="Bundle Telemetry Tamper",
+            revision=revision,
+            assignment_id=UUID(assignment_id),
+            l2_document=l2_doc,
+            l2_report=l2_report,
+            l3_document=l3_doc,
+            l3_report=l3_report,
+            management_document=mgmt_doc,
+            management_report=mgmt_report,
+            assembly=assembly,
+            telemetry_intent=intent,
+            telemetry_document=document,
+            telemetry_report=report,
+        )
+
+    tampered_intent = tel_intent.model_copy(
+        update={
+            "dhcp_relay_boundary": tel_intent.dhcp_relay_boundary.model_copy(
+                update={"planned_relay_count": 99},
+            ),
+        },
+    )
+    with pytest.raises(
+        ReviewBundleError, match="review-bundle-telemetry-intent-fingerprint-mismatch",
+    ):
+        build_with(intent=tampered_intent)
+
+    wrong_event_intent = tel_intent.model_copy(update={"event_id": uuid4()})
+    with pytest.raises(ReviewBundleError, match="review-bundle-telemetry-binding-mismatch"):
+        build_with(intent=wrong_event_intent)
+
+    wrong_source_doc = tel_doc.model_copy(
+        update={
+            "source": tel_doc.source.model_copy(
+                update={"telemetry_intent_fingerprint": "0" * 64},
+            ),
+        },
+    )
+    wrong_source_doc = wrong_source_doc.model_copy(
+        update={"render_fingerprint": _document_fingerprint(wrong_source_doc)},
+    )
+    with pytest.raises(ReviewBundleError, match="review-bundle-telemetry-binding-mismatch"):
+        build_with(document=wrong_source_doc)
+
+    unsafe_safety = TelemetryDocumentSafety.model_construct(
+        **{**TelemetryDocumentSafety().model_dump(), "executable": True},
+    )
+    unsafe_doc = tel_doc.model_copy(update={"safety": unsafe_safety})
+    with pytest.raises(ReviewBundleError, match="review-bundle-telemetry-safety-mismatch"):
+        build_with(document=unsafe_doc)

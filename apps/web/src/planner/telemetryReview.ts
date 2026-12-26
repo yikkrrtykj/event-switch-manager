@@ -41,6 +41,39 @@ const FORBIDDEN_SECRET_KEYS = new Set([
 ])
 
 const sha256 = /^[0-9a-f]{64}$/
+const TELEMETRY_REQUIRED_INTEGRITY = [
+  'revision_hash',
+  'intent_binding',
+  'source_binding',
+  'evidence_registry',
+  'document_fingerprint',
+  'candidate_fingerprints',
+  'candidate_ids_unique',
+  'candidate_set',
+  'safety',
+  'summary',
+] as const
+
+function validDocumentSafety(value: unknown): boolean {
+  const safety = ordinaryRecord(value)
+  return Boolean(
+    safety
+    && safety.read_only === true
+    && safety.candidate_only === true
+    && safety.executable === false
+    && safety.deployable === false
+    && safety.deployment_allowed === false
+    && safety.device_connection === 'none'
+    && safety.running_config_read === false
+    && safety.device_writes_enabled === false
+    && safety.full_config_generated === false
+    && safety.cli === null
+    && safety.deployment_artifact === null
+    && safety.hardware_verified === false
+    && safety.secrets_included === false
+    && safety.secret_placeholder_included === false,
+  )
+}
 
 export type TelemetryStatus = 'NOT_IMPLEMENTED' | 'NOT_APPLICABLE' | 'BLOCKED'
 
@@ -305,6 +338,7 @@ export function validateTelemetryReview(
     problems.push('telemetry-contract')
   }
 
+  const identity = ordinaryRecord(intent.identity)
   if (
     intent.event_id !== binding.eventId
     || intent.revision_id !== binding.revision.id
@@ -321,12 +355,22 @@ export function validateTelemetryReview(
     || report.source?.revision_number !== binding.revision.number
     || report.source?.revision_hash !== binding.revision.content_hash
     || report.source?.telemetry_intent_fingerprint !== intent.intent_fingerprint
+    || !identity
+    || identity.assignment_id !== binding.assignment.assignmentId
+    || identity.hostname !== binding.assignment.hostname
+    || identity.role !== binding.assignment.role
+    || identity.family !== binding.assignment.family
+    || identity.exact_pid !== binding.assignment.pid
+    || identity.software_image !== binding.assignment.image
+    || identity.software_license !== binding.assignment.license
+    || identity.stack_identity !== binding.assignment.stackIdentity
   ) {
     problems.push('telemetry-binding')
   }
 
   if (
-    intent.evidence_registry_id !== TELEMETRY_EVIDENCE_REGISTRY_ID
+    intent.evidence_status !== 'PENDING'
+    || intent.evidence_registry_id !== TELEMETRY_EVIDENCE_REGISTRY_ID
     || intent.evidence_registry_fingerprint !== TELEMETRY_EVIDENCE_REGISTRY_FINGERPRINT
     || document.source?.evidence_registry_id !== TELEMETRY_EVIDENCE_REGISTRY_ID
     || document.source?.evidence_registry_fingerprint !== TELEMETRY_EVIDENCE_REGISTRY_FINGERPRINT
@@ -386,18 +430,32 @@ export function validateTelemetryReview(
     || safety.device_writes_enabled !== false
     || safety.secrets_included !== false
     || safety.cli !== null
+    || !validDocumentSafety(document.safety)
+    || !validDocumentSafety(report.safety)
   ) {
     problems.push('telemetry-safety')
   }
 
   const integrity = ordinaryRecord(report.integrity)
-  if (!integrity || Object.values(integrity).some((flag) => flag !== true)) {
+  if (
+    !integrity
+    || TELEMETRY_REQUIRED_INTEGRITY.some((key) => integrity[key] !== true)
+    || Object.values(integrity).some((flag) => flag !== true)
+  ) {
     problems.push('telemetry-contract')
   }
 
-  const docCandidates = Array.isArray(document.candidates) ? document.candidates : []
-  const reportCandidates = Array.isArray(report.candidates) ? report.candidates : []
-  if (docCandidates.length !== reportCandidates.length) {
+  if (!Array.isArray(document.candidates) || !Array.isArray(report.candidates)) {
+    problems.push('telemetry-contract')
+    return [...new Set(problems)]
+  }
+  const docCandidates = document.candidates
+  const reportCandidates = report.candidates
+  if (
+    docCandidates.length !== reportCandidates.length
+    || new Set(docCandidates.map((item) => item.candidate_id)).size !== docCandidates.length
+    || new Set(reportCandidates.map((item) => item.candidate_id)).size !== reportCandidates.length
+  ) {
     problems.push('telemetry-candidate-set')
   }
   const reportById = new Map(reportCandidates.map((item) => [item.candidate_id, item]))

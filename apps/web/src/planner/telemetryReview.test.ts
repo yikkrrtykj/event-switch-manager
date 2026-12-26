@@ -425,6 +425,45 @@ describe('CIS-04C telemetry review contract', () => {
     expect(validateTelemetryReview(badEmpty, binding)).toContain('telemetry-contract')
   })
 
+  it('rejects empty integrity, tampered document/report safety, non-PENDING status, identity mismatch, duplicates and non-array candidates', () => {
+    const emptyIntegrity = makeFixture(true)
+    emptyIntegrity.report.integrity = {}
+    reseal(emptyIntegrity)
+    expect(validateTelemetryReview(emptyIntegrity, binding)).toContain('telemetry-contract')
+
+    const badDocSafety = makeFixture(true)
+    badDocSafety.document.safety.executable = true
+    reseal(badDocSafety)
+    expect(validateTelemetryReview(badDocSafety, binding)).toContain('telemetry-safety')
+
+    const badReportSafety = makeFixture(true)
+    badReportSafety.report.safety.device_writes_enabled = true
+    reseal(badReportSafety)
+    expect(validateTelemetryReview(badReportSafety, binding)).toContain('telemetry-safety')
+
+    const reviewedStatus = makeFixture(true)
+    reviewedStatus.intent.evidence_status = 'REVIEWED'
+    reseal(reviewedStatus)
+    expect(validateTelemetryReview(reviewedStatus, binding)).toContain('telemetry-pending-registry')
+
+    const badIdentity = makeFixture(true)
+    badIdentity.intent.identity.hostname = 'Other-Core'
+    reseal(badIdentity)
+    expect(validateTelemetryReview(badIdentity, binding)).toContain('telemetry-binding')
+
+    const dupCandidate = makeFixture(true)
+    dupCandidate.document.candidates[1]!.candidate_id =
+      dupCandidate.document.candidates[0]!.candidate_id
+    dupCandidate.report.candidates[1]!.candidate_id =
+      dupCandidate.report.candidates[0]!.candidate_id
+    reseal(dupCandidate)
+    expect(validateTelemetryReview(dupCandidate, binding)).toContain('telemetry-candidate-set')
+
+    const nonArray = makeFixture(true)
+    ;(nonArray.document as unknown as Record<string, unknown>).candidates = null
+    expect(validateTelemetryReview(nonArray, binding)).toContain('telemetry-contract')
+  })
+
   it('parses structured API errors and keeps problem keys localized', () => {
     expect(parseTelemetryError(new ApiError(409, {
       reason_code: 'telemetry-platform-not-supported', stage: 'assignment', failures: [],
