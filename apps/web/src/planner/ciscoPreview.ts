@@ -239,7 +239,7 @@ export interface CiscoAssignment {
   assignmentId: string
   hostname: string
   role: string
-  family: string
+  family: string | null
   physicalDeviceId: string
   pid: string | null
   image: string | null
@@ -666,6 +666,13 @@ export function overallStatus(left: SubsystemStatus, right: SubsystemStatus): Su
   return 'pass'
 }
 
+function exactPidOf(device: RecordValue | undefined): string | null {
+  if (!device || device.vendor !== 'cisco') return null
+  if (typeof device.model !== 'string' || !device.model) return null
+  if (typeof device.verified_serial !== 'string' || !device.verified_serial) return null
+  return device.model.toUpperCase()
+}
+
 export function ciscoAssignments(plan: Plan): CiscoAssignment[] {
   const devices = new Map(records(plan, 'physical_devices').map((device) => [String(device.id), device] as const))
   const stacks = new Map(records(plan, 'stacks').map((stack) => [String(stack.assignment_id), stack] as const))
@@ -675,16 +682,22 @@ export function ciscoAssignments(plan: Plan): CiscoAssignment[] {
     const software = objectRecord(assignment.software)
     const stack = stacks.get(String(assignment.id))
     const members = stack ? objectArray(stack.members) : []
+    const stackIdentity = !members.length
+      ? 'standalone'
+      : members.every((member) => exactPidOf(devices.get(String(member.physical_device_id ?? ''))) !== null)
+        ? 'resolved'
+        : 'unresolved'
     return [{
       assignmentId: String(assignment.id),
       hostname: String(assignment.hostname ?? ''),
       role: String(assignment.role ?? ''),
-      family: String(assignment.family ?? ''),
+      family: assignment.family === null || assignment.family === undefined || assignment.family === ''
+        ? null : String(assignment.family),
       physicalDeviceId: String(assignment.physical_device_id ?? ''),
-      pid: device.model === null || device.model === undefined ? null : String(device.model),
-      image: software.image === undefined ? null : String(software.image),
-      license: software.license === undefined ? null : String(software.license),
-      stackIdentity: members.length ? 'stack:' + String(members.length) : 'standalone',
+      pid: exactPidOf(device),
+      image: software.image === null || software.image === undefined ? null : String(software.image),
+      license: software.license === null || software.license === undefined ? null : String(software.license),
+      stackIdentity,
       isCore: assignment.role === 'core',
     } satisfies CiscoAssignment]
   })

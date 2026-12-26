@@ -1,7 +1,7 @@
 import { enumLabel, severityLabel, translator } from '../messages'
 import type { MessageKey } from '../messages'
 import { useMessages } from '../locale'
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Button, Input, Select, Table } from '../components/ui'
 import { clean, defaults, display, get, options } from './catalog'
 import type { Field, Group } from './catalog'
@@ -29,6 +29,24 @@ export function PlanTable({ group, plan, issues, location, locked, update, onFor
   const malformed = group.single ? value != null && !isRecord(value)
     : value !== undefined && (!Array.isArray(value) || !value.every(isRecord))
   const all = group.single ? value && !malformed ? [object(value)] : [] : records(plan, group.key)
+  const assignmentOptions = useMemo(() => (isPort ? options(plan, 'assignments') : []), [isPort, plan])
+  const portChannelNumbersByPortId = useMemo(() => {
+    const map = new Map<string, string>()
+    if (!isPort) return map
+    const grouped = new Map<string, string[]>()
+    for (const channel of records(plan, 'port_channels')) {
+      if (!Array.isArray(channel.member_ids)) continue
+      const num = String(channel.number ?? '')
+      for (const memberId of channel.member_ids) {
+        if (typeof memberId !== 'string') continue
+        const list = grouped.get(memberId)
+        if (list) list.push(num)
+        else grouped.set(memberId, [num])
+      }
+    }
+    for (const [portId, nums] of grouped) map.set(portId, nums.join(', '))
+    return map
+  }, [isPort, plan])
   const [search, setSearch] = useState('')
   const [device, setDevice] = useState('')
   const [stack, setStack] = useState('')
@@ -126,7 +144,7 @@ export function PlanTable({ group, plan, issues, location, locked, update, onFor
         <Select aria-label={t('filterPortsByDevice')} value={device}
           onChange={(event) => { setDevice(event.target.value); setStack(''); resetSelection() }}>
           <option value="">{t('allDevices')}</option>
-          {options(plan, 'assignments').map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+          {assignmentOptions.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </Select>
         <Select aria-label={t('filterPortsByStackMember')} value={stack} onChange={(event) => { setStack(event.target.value); resetSelection() }}>
           <option value="">{t('allStackMembers')}</option>
@@ -169,8 +187,7 @@ export function PlanTable({ group, plan, issues, location, locked, update, onFor
               <dl>{group.fields.filter((field) => isPortSetting(field) && !group.columns.includes(field.key)).map((field) =>
                 <Fragment key={field.key}><dt>{t(field.label)}</dt>
                   <dd>{describePortValue(t, plan, field, get(item, field.key))}</dd></Fragment>)}
-                {isPort && <><dt>{t('portChannel')}</dt><dd>{records(plan, 'port_channels').filter((channel) =>
-                  Array.isArray(channel.member_ids) && item.id !== undefined && channel.member_ids.includes(item.id)).map((channel) => channel.number).join(', ') || t('none')}</dd></>}
+                {isPort && <><dt>{t('portChannel')}</dt><dd>{typeof item.id === 'string' ? portChannelNumbersByPortId.get(item.id) || t('none') : t('none')}</dd></>}
                 <dt>{t('hardwareSettings')}</dt><dd>{t('notVerified')}</dd>
               </dl>
             </details></td>}

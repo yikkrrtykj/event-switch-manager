@@ -42,10 +42,13 @@ export async function request<T>(path: string, options?: RequestInit): Promise<T
   return (await response.json()) as T
 }
 
-export const getHealth = () => request<Health>('/health')
-export const getEvents = () => request<EventRecord[]>('/events')
-export const getDevices = (eventId: string) =>
-  request<DeviceRecord[]>('/events/' + encodeURIComponent(eventId) + '/devices')
+const signalOptions = (signal?: AbortSignal): RequestInit | undefined =>
+  signal ? { signal } : undefined
+
+export const getHealth = (signal?: AbortSignal) => request<Health>('/health', signalOptions(signal))
+export const getEvents = (signal?: AbortSignal) => request<EventRecord[]>('/events', signalOptions(signal))
+export const getDevices = (eventId: string, signal?: AbortSignal) =>
+  request<DeviceRecord[]>('/events/' + encodeURIComponent(eventId) + '/devices', signalOptions(signal))
 
 export const createEvent = (input: EventInput) =>
   request<EventRecord>('/events', {

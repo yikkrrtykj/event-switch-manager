@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { ApiError } from '../api'
+import { enUS } from '../locales/en-US'
+import { zhCN } from '../locales/zh-CN'
+import { translate } from '../messages'
 import { canonicalSha256 } from './canonical'
 import type { PreviewBinding } from './ciscoPreview'
 import {
@@ -6,7 +10,9 @@ import {
   MANAGEMENT_EVIDENCE_REGISTRY_ID,
   MANAGEMENT_EXPECTED_TOPICS,
   MANAGEMENT_CANDIDATE_CONTRACT, MANAGEMENT_INTENT_CONTRACT,
+  MANAGEMENT_PROBLEM_KEYS,
   MANAGEMENT_VALIDATION_CONTRACT,
+  parseManagementError,
   validateManagementReview,
 } from './managementAuth'
 import type {
@@ -533,5 +539,32 @@ describe('management/SSHv2 contract', () => {
     }
     expect(validateManagementReview(value, binding, [impostor]))
       .toContain('management-pending-registry')
+  })
+
+  it('parses structured API errors and maps problem codes to localized message keys', () => {
+    expect(parseManagementError(new ApiError(409, {
+      reason_code: 'management-candidate-unavailable', stage: 'candidate', failures: ['missing'],
+    }))).toEqual({
+      status: 409,
+      reasonCode: 'management-candidate-unavailable',
+      stage: 'candidate',
+      failures: ['missing'],
+      detail: '',
+    })
+    for (const code of [
+      'management-secret-material',
+      'management-pending-registry',
+      'management-vlan',
+      'management-ssh-policy',
+      'management-contract',
+      'management-intent-fingerprint',
+    ]) {
+      const key = MANAGEMENT_PROBLEM_KEYS[code]
+      expect(key, code).toBeDefined()
+      expect(Object.hasOwn(enUS, key!), code).toBe(true)
+      expect(Object.hasOwn(zhCN, key!), code).toBe(true)
+      expect(translate('en-US', key!)).toBeTruthy()
+      expect(translate('zh-CN', key!)).toBeTruthy()
+    }
   })
 })

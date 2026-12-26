@@ -142,7 +142,13 @@ def check_inventory(v: Validation) -> None:
             serials.add(identity)
     assignments = v.index("assignments", p.assignments, lambda x: x.id)
     v.index("assignments", p.assignments, lambda x: x.hostname.casefold())
-    v.index("assignments", (a for a in p.assignments if a.management_ip), lambda x: x.management_ip)
+    seen_management_ips: set[object] = set()
+    for i, entry in enumerate(p.assignments):
+        if entry.management_ip is None:
+            continue
+        if entry.management_ip in seen_management_ips:
+            v.error(f"assignments.{i}", "duplicate", f"Duplicate value {entry.management_ip}")
+        seen_management_ips.add(entry.management_ip)
     vlans = {x.id: x for x in p.vlans}
     stacks: dict[UUID, dict[int, UUID]] = {}
     used_chassis: dict[UUID, UUID] = {}

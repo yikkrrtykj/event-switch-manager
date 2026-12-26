@@ -178,12 +178,31 @@ export function defaults(fields: Field[]): RecordValue {
   return fields.reduce((record, item) => item.initial === undefined ||
     item.when && get(record, item.when[0]) !== item.when[1] ? record : set(record, item.key, item.initial), {})
 }
+const referenceLabelCache = new WeakMap<Plan, Map<string, Map<string | number, string>>>()
+
+function referenceLabelMap(plan: Plan, reference: string): Map<string | number, string> {
+  let byRef = referenceLabelCache.get(plan)
+  if (!byRef) {
+    byRef = new Map()
+    referenceLabelCache.set(plan, byRef)
+  }
+  let labels = byRef.get(reference)
+  if (!labels) {
+    labels = new Map(options(plan, reference).map((choice) => [choice.id, choice.label]))
+    byRef.set(reference, labels)
+  }
+  return labels
+}
+
 export function options(plan: Plan, key: string, include: (record: RecordValue) => boolean = () => true) {
+  const assignmentHostnames = key.endsWith('interfaces')
+    ? new Map(records(plan, 'assignments').map((item) => [item.id, item.hostname]))
+    : null
   return records(plan, key).filter(include).flatMap((record) => {
     const id = record.id ?? record.assignment_id
     if (typeof id !== 'string' && typeof id !== 'number') return []
     const label = record.name ?? record.hostname ?? record.network ?? record.target ?? record.model ?? record.vendor ?? id
-    const owner = key.endsWith('interfaces') ? records(plan, 'assignments').find((item) => item.id === record.assignment_id)?.hostname : null
+    const owner = assignmentHostnames ? assignmentHostnames.get(record.assignment_id) : null
     const prefix = key === 'vlans' ? String(id) + ' — ' : owner ? String(owner) + ' / ' : ''
     const suffix = key === 'physical_devices' ? ' · ' + String(record.verified_serial ?? String(id).slice(0, 8)) : ''
     return [{ id, label: prefix + String(label) + suffix }]
@@ -197,8 +216,10 @@ export function display(t: Translator, plan: Plan, item: Field, value: Value | u
   if (item.key === 'capability_status' && value !== 'verified' || item.key === 'verified_serial' && !value) return t('unverifiedBadge')
   if (value == null || value === '') return '—'
   if (item.reference) {
-    const choices = options(plan, item.reference)
-    return (Array.isArray(value) ? value : [value]).map((id) => choices.find((choice) => choice.id === id)?.label ?? String(id)).join(' / ') || '—'
+    const labels = referenceLabelMap(plan, item.reference)
+    return (Array.isArray(value) ? value : [value]).map((id) => (
+      typeof id === 'string' || typeof id === 'number' ? labels.get(id) ?? String(id) : String(id)
+    )).join(' / ') || '—'
   }
   if (Array.isArray(value)) return value.length && typeof value[0] === 'object' ? String(value.length) : value.join(', ') || '—'
   if ((item.choices || item.key === 'capability_status') && typeof value === 'string') return enumLabel(t, value, item.key)

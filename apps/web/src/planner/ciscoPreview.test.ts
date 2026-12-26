@@ -264,4 +264,51 @@ describe('L2 unified preview contracts', () => {
       failures: ['source-mismatch'],
     }))).toMatchObject({ status: 409, reasonCode: 'validation-integrity-failure', failures: ['source-mismatch'] })
   })
+
+  it('gates exact uppercase PID on verified serial and preserves null family and software fields', () => {
+    const plan = structuredClone(revision.plan)
+    plan.physical_devices = [
+      { id: 'dev-unverified', vendor: 'cisco', model: 'C9300L-24P-4X' },
+      { id: 'dev-verified', vendor: 'cisco', model: 'c9300l-24p-4x', verified_serial: 'SER-1' },
+    ]
+    plan.assignments = [
+      {
+        id: 'assign-unverified', hostname: 'Unverified', role: 'access',
+        family: null, physical_device_id: 'dev-unverified',
+        software: { image: null, license: null },
+      },
+      {
+        id: 'assign-verified', hostname: 'Verified', role: 'access',
+        physical_device_id: 'dev-verified',
+      },
+    ]
+    const found = ciscoAssignments(plan)
+    expect(found).toHaveLength(2)
+    expect(found.find((item) => item.assignmentId === 'assign-unverified')).toMatchObject({
+      pid: null, family: null, image: null, license: null, stackIdentity: 'standalone',
+    })
+    expect(found.find((item) => item.assignmentId === 'assign-verified')).toMatchObject({
+      pid: 'C9300L-24P-4X', family: null, image: null, license: null, stackIdentity: 'standalone',
+    })
+  })
+
+  it('marks stackIdentity resolved only when every member has a verified Cisco PID', () => {
+    const plan = structuredClone(revision.plan)
+    plan.physical_devices = [
+      { id: 'm1', vendor: 'cisco', model: 'c9300l-24p-4x', verified_serial: 'SER-1' },
+      { id: 'm2', vendor: 'cisco', model: 'c9300l-24p-4x', verified_serial: 'SER-2' },
+      { id: 'm3', vendor: 'cisco', model: 'c9300l-24p-4x' },
+    ]
+    plan.assignments = [
+      { id: 'stack-ok', hostname: 'StackOK', role: 'access', family: 'catalyst-9300', physical_device_id: 'm1' },
+      { id: 'stack-bad', hostname: 'StackBad', role: 'access', family: 'catalyst-9300', physical_device_id: 'm1' },
+    ]
+    plan.stacks = [
+      { assignment_id: 'stack-ok', members: [{ physical_device_id: 'm1' }, { physical_device_id: 'm2' }] },
+      { assignment_id: 'stack-bad', members: [{ physical_device_id: 'm1' }, { physical_device_id: 'm3' }] },
+    ]
+    const found = ciscoAssignments(plan)
+    expect(found.find((item) => item.assignmentId === 'stack-ok')?.stackIdentity).toBe('resolved')
+    expect(found.find((item) => item.assignmentId === 'stack-bad')?.stackIdentity).toBe('unresolved')
+  })
 })

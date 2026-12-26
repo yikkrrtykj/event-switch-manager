@@ -4,7 +4,7 @@ import { ApiError, json, request } from '../api'
 
 export type Value = null | boolean | number | string | Value[] | RecordValue
 export type RecordValue = { [key: string]: Value }
-export type Plan = RecordValue & { schema_version: 1; event_id: string; management_vlan: number }
+export type Plan = RecordValue & { schema_version: 1; event_id: string; management_vlan: number | null }
 export type Issue = { path: string; code: string; message: string; severity: 'ERROR' | 'WARNING' }
 export type Status = 'VALID' | 'VALID_WITH_WARNINGS' | 'INVALID'
 export type Summary = { id: string; number: number; content_hash: string; created_at: string; schema_version: number }

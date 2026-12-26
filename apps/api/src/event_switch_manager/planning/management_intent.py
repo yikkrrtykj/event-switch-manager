@@ -260,7 +260,14 @@ def build_management_intent(
     subnets = [
         subnet for subnet in plan.subnets if subnet.vlan == management_vlan
     ]
-    management_subnet = str(subnets[0].network) if subnets else None
+    matched_subnet = (
+        next((subnet for subnet in subnets if management_ip in subnet.network), None)
+        if management_ip is not None else None
+    )
+    management_subnet = (
+        str(matched_subnet.network) if matched_subnet is not None
+        else str(subnets[0].network) if subnets else None
+    )
     duplicate_ip = bool(
         management_ip is not None
         and any(
@@ -276,7 +283,7 @@ def build_management_intent(
         reachability_reasons.append("management-ip-not-planned")
     elif not subnets:
         reachability_reasons.append("management-vlan-has-no-subnet")
-    elif not any(management_ip in subnet.network for subnet in subnets):
+    elif matched_subnet is None:
         reachability_reasons.append("management-ip-outside-management-subnet")
     if duplicate_ip:
         reachability_reasons.append("management-ip-duplicate")
@@ -295,7 +302,7 @@ def build_management_intent(
     reasons = [*reachability_reasons, *routing_reasons]
 
     ssh_reasons: list[str] = ["management-evidence-pending"]
-    if management_ip is None or not subnets or duplicate_ip:
+    if reachability_status == "BLOCKED":
         ssh_reasons.append("management-reachability-not-validated")
     if assignment.management_domain is None:
         ssh_reasons.append("ssh-domain-name-not-planned")

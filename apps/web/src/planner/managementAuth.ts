@@ -1,6 +1,8 @@
 import { ApiError } from '../api'
+import type { MessageKey } from '../messages'
 import { canonicalSha256 } from './canonical'
-import type { PreviewBinding } from './ciscoPreview'
+import { parsePreviewError } from './ciscoPreview'
+import type { PreviewBinding, PreviewError } from './ciscoPreview'
 
 export const MANAGEMENT_INTENT_CONTRACT = 'cis-04b-management-intent-v1'
 export const MANAGEMENT_CANDIDATE_CONTRACT = 'cis-04b-cisco-management-cli-candidate-v1'
@@ -21,6 +23,42 @@ export const MANAGEMENT_EXPECTED_TOPICS = [
   'management-aaa-login-default',
   'management-console-auth',
 ] as const
+export const MANAGEMENT_PROBLEM_KEYS: Record<string, MessageKey> = {
+  'management-secret-material': 'ciscoManagementProblemSecret',
+  'management-pending-registry': 'ciscoManagementProblemRegistry',
+  'management-intent-contract': 'ciscoManagementProblemContract',
+  'management-intent-fingerprint': 'ciscoManagementProblemFingerprint',
+  'management-intent-binding': 'ciscoManagementProblemBinding',
+  'management-vlan': 'ciscoManagementProblemBinding',
+  'management-identity-binding': 'ciscoManagementProblemBinding',
+  'management-domain-binding': 'ciscoManagementProblemBinding',
+  'management-domain-unavailable': 'ciscoManagementProblemBinding',
+  'management-ssh-policy': 'ciscoManagementProblemSafety',
+  'management-authentication': 'ciscoManagementProblemSafety',
+  'management-credential-reference': 'ciscoManagementProblemSafety',
+  'management-console-recovery': 'ciscoManagementProblemSafety',
+  'management-aaa': 'ciscoManagementProblemSafety',
+  'management-validation-scope': 'ciscoManagementProblemSafety',
+  'management-safety': 'ciscoManagementProblemSafety',
+  'management-report-contract': 'ciscoManagementProblemContract',
+  'management-report-fingerprint': 'ciscoManagementProblemFingerprint',
+  'management-report-binding': 'ciscoManagementProblemBinding',
+  'management-report-revision': 'ciscoManagementProblemBinding',
+  'management-report-integrity': 'ciscoManagementProblemContract',
+  'management-report-summary': 'ciscoManagementProblemContract',
+  'management-topic-set': 'ciscoManagementProblemContract',
+  'management-candidate-duplicate': 'ciscoManagementProblemContract',
+  'management-evidence-binding': 'ciscoManagementProblemRegistry',
+  'management-reviewed-claim': 'ciscoManagementProblemRegistry',
+  'management-document-contract': 'ciscoManagementProblemContract',
+  'management-document-binding': 'ciscoManagementProblemBinding',
+  'management-document-fingerprint': 'ciscoManagementProblemFingerprint',
+  'management-document-safety': 'ciscoManagementProblemSafety',
+  'management-document-candidate': 'ciscoManagementProblemContract',
+  'management-command-text': 'ciscoManagementProblemSafety',
+  'management-document-topic-set': 'ciscoManagementProblemContract',
+  'management-contract': 'ciscoManagementProblemContract',
+}
 const MANAGEMENT_PENDING_REVIEW_STATE = 'pending-independent-review'
 const MANAGEMENT_REQUIRED_INTEGRITY = [
   'revision_hash', 'intent_binding', 'source_binding', 'evidence_registry',
@@ -422,17 +460,8 @@ function isoBinding(
     assignmentId === binding.assignment.assignmentId
 }
 
-export function parseManagementError(error: unknown) {
-  if (error instanceof ApiError) {
-    const detail = ordinaryRecord(error.detail)
-    return {
-      status: error.status,
-      reasonCode: detail && typeof detail.reason_code === 'string' ? detail.reason_code : '',
-      stage: detail && typeof detail.stage === 'string' ? detail.stage : '',
-      failures: detail && Array.isArray(detail.failures) ? detail.failures.filter((item): item is string => typeof item === 'string') : [],
-    }
-  }
-  return { status: null, reasonCode: '', stage: '', failures: [] as string[] }
+export function parseManagementError(error: unknown): PreviewError {
+  return parsePreviewError(error)
 }
 
 async function getJson(path: string, signal?: AbortSignal): Promise<unknown> {

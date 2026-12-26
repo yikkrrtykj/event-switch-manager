@@ -1631,8 +1631,9 @@ def test_document_exposes_no_command_sequence_or_full_configuration(
 
 
 def test_renderer_module_imports_no_device_or_network_path() -> None:
-    source = Path(
-        "src/event_switch_manager/planning/layer2_cli_candidates.py"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "src/event_switch_manager/planning/layer2_cli_candidates.py"
     ).read_text(encoding="utf-8")
     for forbidden in (
         "import socket", "import paramiko", "import netmiko", "import napalm",

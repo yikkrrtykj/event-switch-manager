@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EventRecord } from '../api'
 import { Badge, Button, Dialog, Input, Loading, Select, Table } from '../components/ui'
 import { message, severityLabel, statusLabel, validationCounts } from '../messages'
@@ -45,7 +45,8 @@ export function Workspace({ event, section, navigate, onDirty }: {
   const [comparison, setComparison] = useState<Revision>()
   const heading = useRef<HTMLHeadingElement>(null)
   const pending = useRef<AbortController>(null)
-  const currentFingerprint = fingerprint(plan)
+  const currentFingerprint = useMemo(() => fingerprint(plan), [plan])
+  const revisionFingerprint = useMemo(() => (revision ? fingerprint(revision.plan) : ''), [revision])
   const dirty = Boolean(plan && !historical && baseline !== currentFingerprint)
 
   useEffect(() => { onDirty(dirty || busy || formDirty, formDirty) }, [busy, dirty, formDirty, onDirty])
@@ -225,7 +226,7 @@ export function Workspace({ event, section, navigate, onDirty }: {
 
   const pane = sections[section] ?? sections.addressing!
   const title = section === 'ports' || section === 'topology' ? t(pane.label) : t('planner')
-  if (!plan) return <main id="main" className="shell screen">
+  if (!plan) return <main id="main" tabIndex={-1} className="shell screen">
     <h1>{title}</h1>
     <div className="panel">{error ? <>
       <p role="alert" className="error-text">{t(error)}</p>
@@ -236,7 +237,7 @@ export function Workspace({ event, section, navigate, onDirty }: {
   const errors = issues.filter((issue) => issue.severity === 'ERROR').length
   const filtered = issues.filter((issue) => !filter || issue.severity === filter)
   const locked = historical || busy
-  return <main id="main" className="shell screen">
+  return <main id="main" tabIndex={-1} className="shell screen">
     <div className="page-head">
       <div><p className="breadcrumb">{event.name} <span aria-hidden="true">/</span> {t('eventWorkspace')}</p>
         <h1 tabIndex={-1} ref={heading}>{title}</h1></div>
@@ -257,7 +258,7 @@ export function Workspace({ event, section, navigate, onDirty }: {
         <span role="status">{historical ? t('readOnlyRevision') : dirty ? t('unsavedChanges') : t('draftUpToDate')}</span>
       </div>
       {revision && <details className="revision-meta">
-        <summary>{t(fingerprint(revision.plan) === currentFingerprint ? 'revisionNumber' : 'baseRevisionNumber', { number: revision.number })}</summary>
+        <summary>{t(revisionFingerprint === currentFingerprint ? 'revisionNumber' : 'baseRevisionNumber', { number: revision.number })}</summary>
         <div className="metadata">
           <div>{t('revisionId')} <code>{revision.id}</code></div><div>SHA-256 <code>{revision.content_hash}</code></div>
           <Button onClick={() => void copy(revision.content_hash, setNotice, setError)}>{t('copyHash')}</Button>
@@ -294,7 +295,10 @@ export function Workspace({ event, section, navigate, onDirty }: {
     </nav>}
     {section === 'addressing' && <div className="plan-vlan"><label htmlFor="plan-vlan">{t('planManagementVlan')}</label>
       <Input id="plan-vlan" type="number" min={1} max={4094} readOnly={locked}
-        value={plan.management_vlan ?? ''} onChange={(event) => update({ ...plan, management_vlan: Number(event.target.value) })} />
+        value={plan.management_vlan ?? ''} onChange={(event) => {
+          const raw = event.target.value
+          update({ ...plan, management_vlan: raw === '' ? null : Number(raw) })
+        }} />
     </div>}
     <div className="collections">
       {catalog.filter((group) => pane?.keys.includes(group.key)).map((group) =>

@@ -38,23 +38,23 @@ export function Dashboard({ events, setEvents, eventError, selectedId, setSelect
   const [saveError, setSaveError] = useState<MessageKey | ''>('')
 
   useEffect(() => {
-    let active = true
-    void getHealth().then(
-      (result) => { if (active) setHealth(result) },
-      () => { if (active) setHealthUnavailable(true) },
+    const controller = new AbortController()
+    void getHealth(controller.signal).then(
+      (result) => { if (!controller.signal.aborted) setHealth(result) },
+      () => { if (!controller.signal.aborted) setHealthUnavailable(true) },
     )
-    return () => { active = false }
+    return () => controller.abort()
   }, [])
 
   useEffect(() => {
     if (!selectedId) return
-    let active = true
+    const controller = new AbortController()
     setInventory(null)
-    void getDevices(selectedId).then(
-      (devices) => { if (active) setInventory({ eventId: selectedId, devices }) },
-      () => { if (active) setInventory({ eventId: selectedId, devices: null }) },
+    void getDevices(selectedId, controller.signal).then(
+      (devices) => { if (!controller.signal.aborted) setInventory({ eventId: selectedId, devices }) },
+      () => { if (!controller.signal.aborted) setInventory({ eventId: selectedId, devices: null }) },
     )
-    return () => { active = false }
+    return () => controller.abort()
   }, [selectedId])
 
   async function submitEvent(event: FormEvent<HTMLFormElement>) {
@@ -86,7 +86,7 @@ export function Dashboard({ events, setEvents, eventError, selectedId, setSelect
   const devices = inventory?.eventId === selectedId ? inventory.devices : undefined
 
   return (
-    <main id="main" className="shell screen">
+    <main id="main" tabIndex={-1} className="shell screen">
         <div className="page-head">
           <h1>{eventsOnly ? t('events') : t('dashboard')}</h1>
           {selected && <div className="actions">
@@ -175,12 +175,16 @@ function PlanSummary({ event }: { event: EventRecord }) {
   const [error, setError] = useState(false)
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    let active = true
-    void list(event.id).then((entries) => {
+    const controller = new AbortController()
+    void list(event.id, controller.signal).then((entries) => {
+      if (controller.signal.aborted) return null
       const latest = entries.at(-1)
-      return latest ? read(event.id, latest.id) : null
-    }).then((detail) => { if (active) setEntry(detail) }, () => { if (active) setError(true) })
-    return () => { active = false }
+      return latest ? read(event.id, latest.id, controller.signal) : null
+    }).then(
+      (detail) => { if (!controller.signal.aborted) setEntry(detail) },
+      () => { if (!controller.signal.aborted) setError(true) },
+    )
+    return () => controller.abort()
   }, [attempt, event.id])
   const planned = entry ? records(entry.plan, 'physical_devices') : []
   const pending = planned.filter((item) => !item.verified_serial).length

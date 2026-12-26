@@ -1,10 +1,12 @@
-﻿import { ApiError } from '../api'
+import { ApiError } from '../api'
+import { parsePreviewError } from './ciscoPreview'
 import type {
   L2CandidateDocument,
   L2CandidateValidation,
   L2DocumentCandidate,
   L2ValidationReport,
   PreviewBinding,
+  PreviewError,
 } from './ciscoPreview'
 import type {
   L3Candidate,
@@ -89,9 +91,8 @@ export const CONFIG_ASSEMBLY_PROBLEM_KEYS: Record<string, string> = {
 }
 
 const NOT_IMPLEMENTED_SECTIONS = new Set(['snmp-syslog-ntp'])
-const BASE_L2_SECTIONS = new Set([
-  'vlan-definitions', 'stp-vtp', 'physical-interfaces', 'access-trunk-vlans',
-])
+const DEVICE_L2_SECTIONS = new Set(['vlan-definitions', 'stp-vtp'])
+const PORT_L2_SECTIONS = new Set(['physical-interfaces', 'access-trunk-vlans'])
 const CORE_L3_SECTIONS = new Set(['ip-routing', 'svi', 'routes'])
 const SECTION_IDS = new Set<string>(CONFIG_ASSEMBLY_SECTIONS)
 const CHECK_IDS = new Set<string>(CONFIG_ASSEMBLY_CHECKS)
@@ -310,18 +311,8 @@ function integer(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0
 }
 
-export function parseAssemblyError(error: unknown) {
-  if (error instanceof ApiError) {
-    const detail = ordinaryRecord(error.detail)
-    return {
-      status: error.status,
-      reasonCode: detail && text(detail.reason_code) ? detail.reason_code : '',
-      stage: detail && text(detail.stage) ? detail.stage : '',
-      failures: detail && Array.isArray(detail.failures)
-        ? detail.failures.filter(text) : [],
-    }
-  }
-  return { status: null, reasonCode: '', stage: '', failures: [] }
+export function parseAssemblyError(error: unknown): PreviewError {
+  return parsePreviewError(error)
 }
 
 export async function fetchConfigAssembly(
@@ -517,25 +508,59 @@ function buildTrustIndex(
   }
 }
 
+function hasPlannedPortsForAssignment(binding: PreviewBinding): boolean | null {
+  const plan = ordinaryRecord(binding.revision?.plan)
+  if (!plan) return null
+  const assignmentId = binding.assignment.assignmentId
+  const physicalInterfaces = ordinaryArray(plan.physical_interfaces)
+  if (physicalInterfaces.some((entry) => {
+    const record = ordinaryRecord(entry)
+    return record?.assignment_id === assignmentId
+  })) {
+    return true
+  }
+  const logicalIds = new Set(
+    ordinaryArray(plan.logical_interfaces).flatMap((entry) => {
+      const record = ordinaryRecord(entry)
+      return record?.assignment_id === assignmentId && typeof record.id === 'string'
+        ? [record.id] : []
+    }),
+  )
+  return ordinaryArray(plan.port_channels).some((entry) => {
+    const record = ordinaryRecord(entry)
+    return typeof record?.interface_id === 'string' && logicalIds.has(record.interface_id)
+  })
+}
+
+function isSectionRequired(
+  sectionId: string,
+  candidatesCount: number,
+  trust: TrustIndex | null,
+  hasPlannedPorts: boolean | null,
+): boolean {
+  if (sectionId === 'management-auth-ssh') return true
+  if (sectionId === 'snmp-syslog-ntp') return false
+  if (DEVICE_L2_SECTIONS.has(sectionId)) return true
+  if (PORT_L2_SECTIONS.has(sectionId)) {
+    return hasPlannedPorts === null ? true : hasPlannedPorts || candidatesCount > 0
+  }
+  if (CORE_L3_SECTIONS.has(sectionId)) return Boolean(trust?.l3Applicable)
+  if (sectionId === 'dhcp') {
+    return [...(trust?.l3.values() ?? [])].some(
+      (source) => source.document_candidate.category === 'dhcp-helper-address',
+    )
+  }
+  return candidatesCount > 0
+}
+
 function deriveRequiredSections(
   sections: readonly AssemblySection[],
   trust: TrustIndex | null,
+  hasPlannedPorts: boolean | null,
 ): Set<string> {
   const required = new Set<string>()
   for (const section of sections) {
-    if (section.section_id === 'management-auth-ssh') {
-      required.add(section.section_id)
-    } else if (section.section_id === 'snmp-syslog-ntp') {
-      continue
-    } else if (BASE_L2_SECTIONS.has(section.section_id)) {
-      required.add(section.section_id)
-    } else if (CORE_L3_SECTIONS.has(section.section_id)) {
-      if (trust?.l3Applicable) required.add(section.section_id)
-    } else if (section.section_id === 'dhcp') {
-      if ([...(trust?.l3.values() ?? [])].some(
-        (source) => source.document_candidate.category === 'dhcp-helper-address',
-      )) required.add(section.section_id)
-    } else if (section.candidates.length > 0) {
+    if (isSectionRequired(section.section_id, section.candidates.length, trust, hasPlannedPorts)) {
       required.add(section.section_id)
     }
   }
@@ -710,6 +735,7 @@ export function validateAssembly(
   }
 
   const sections = ordinaryArray(raw.sections) as AssemblySection[]
+  const hasPlannedPorts = hasPlannedPortsForAssignment(binding)
   const sectionIds = new Set<string>()
   const sectionById = new Map<string, AssemblySection>()
   const assemblyCandidateIds = new Set<string>()
@@ -819,14 +845,9 @@ export function validateAssembly(
       section.blocked_count !== blocked) {
       problems.push('assembly-section-counts')
     }
-    const required = BASE_L2_SECTIONS.has(section.section_id) ||
-      section.section_id === 'management-auth-ssh' ||
-      (CORE_L3_SECTIONS.has(section.section_id) && Boolean(trustIndex?.l3Applicable)) ||
-      (section.section_id === 'dhcp' && [...(trustIndex?.l3.values() ?? [])].some(
-        (candidate) => candidate.document_candidate.category === 'dhcp-helper-address',
-      )) ||
-      (['port-channels-lacp', 'portfast-bpdu-poe'].includes(section.section_id) &&
-        candidates.length > 0)
+    const required = isSectionRequired(
+      section.section_id, candidates.length, trustIndex, hasPlannedPorts,
+    )
     if (section.required !== required) problems.push('assembly-required-section')
     if (required && section.status === 'NOT_APPLICABLE') {
       problems.push('assembly-section-status')
@@ -910,7 +931,7 @@ export function validateAssembly(
   }
   if (!sameSet(checkIds, CHECK_IDS)) problems.push('assembly-cross-check-set')
 
-  const derivedRequired = deriveRequiredSections(sections, trustIndex)
+  const derivedRequired = deriveRequiredSections(sections, trustIndex, hasPlannedPorts)
   const requiredSections = sections.filter((section) => derivedRequired.has(section.section_id))
   const derivedStatus = derivedCompletenessStatus(requiredSections, checks)
   const derivedMissingSections = requiredSections

@@ -1,7 +1,7 @@
 import { enumLabel } from '../messages'
 import { describeIssue } from './diagnostics'
 import { useMessages } from '../locale'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Button, Dialog, Select, Table } from '../components/ui'
 import { get, set } from './catalog'
 import type { Field } from './catalog'
@@ -35,21 +35,23 @@ export function PortEditor({ title, targets, fields, plan, path, issues, focus, 
   const [showKept, setShowKept] = useState(false)
   const ref = useFieldFocus(focus)
   const reviewHeading = useRef<HTMLHeadingElement>(null)
-  const dirty = Object.keys(operations).length > 0 || fingerprint(record) !== fingerprint(original)
-  const modes = targets.map(({ item }) => portMode(item, operations))
+  const originalFingerprint = useMemo(() => fingerprint(original), [original])
+  const recordFingerprint = useMemo(() => fingerprint(record), [record])
+  const dirty = Object.keys(operations).length > 0 || recordFingerprint !== originalFingerprint
+  const modes = useMemo(() => targets.map(({ item }) => portMode(item, operations)), [operations, targets])
   const label = aggregate ? aggregatePortLabel : physicalPortLabel
-  const controls = fields.filter(isPortSetting)
-  const identity = fields.filter((field) => !isPortSetting(field))
+  const controls = useMemo(() => fields.filter(isPortSetting), [fields])
+  const identity = useMemo(() => fields.filter((field) => !isPortSetting(field)), [fields])
   const isAvailable = (field: Field) => modes.every((mode) => portFieldApplies(field, mode))
   const canResetHidden = (field: Field) => !batch && canResetPortField(field, true) &&
     hasPortValue(get(original, field.key)) && get(original, modeKey) === modes[0]
   const canApply = (field: Field) => isAvailable(field) ||
     (canResetHidden(field) && operations[field.key]?.kind === 'reset')
-  const proposed = targets.map(({ item, index }) => {
+  const proposed = useMemo(() => targets.map(({ item, index }) => {
     const edit = editPort(item, batch ? item : record, fields, operations, canApply)
     const target = label(t, plan, batch ? item : edit.next)
     return { index, ...target, ...edit, changed: fingerprint(edit.next) !== fingerprint(item) }
-  })
+  }), [batch, fields, label, modes, operations, original, plan, record, t, targets])
   const changed = creating || proposed.some((item) => item.changed)
   const hasCleanup = proposed.some(({ changes }) => changes.some((change) => change.operation === 'clearOnModeChange'))
   const currentValues = new Map(controls.map((field) => [field.key, commonPortValue(field, targets)]))
@@ -57,17 +59,18 @@ export function PortEditor({ title, targets, fields, plan, path, issues, focus, 
   const memberIds = (value: Value | undefined) => Array.isArray(value)
     ? value.filter((item): item is string => typeof item === 'string')
     : []
-  const membership: MembershipChange | undefined = aggregate
+  const membership: MembershipChange | undefined = useMemo(() => (aggregate
     ? {
       original: memberIds(original.member_ids),
       proposed: memberIds(proposedRecord.member_ids),
       lacp: proposedRecord.lacp,
     }
-    : undefined
-  const previewPlan = aggregate
+    : undefined), [aggregate, original.member_ids, proposedRecord.lacp, proposedRecord.member_ids])
+  const previewPlan = useMemo(() => (aggregate
     ? applyProposedChannel(plan, proposedRecord)
-    : applyProposedPorts(plan, proposed.map(({ index, next }) => ({ index, next })))
-  const capabilityTargets: CapabilityTarget[] = (() => {
+    : applyProposedPorts(plan, proposed.map(({ index, next }) => ({ index, next })))),
+  [aggregate, plan, proposed, proposedRecord])
+  const capabilityTargets: CapabilityTarget[] = useMemo(() => {
     if (aggregate) {
       const physical = records(plan, 'physical_interfaces')
       const members = Array.isArray(proposedRecord.member_ids) ? proposedRecord.member_ids : []
@@ -94,18 +97,14 @@ export function PortEditor({ title, targets, fields, plan, path, issues, focus, 
         device, member, name, item: next,
       }]
     })
-  })()
+  }, [aggregate, plan, proposed, proposedRecord, t])
   const capabilityStates = useDraftCapability(
     previewPlan, capabilityTargets, aggregate ? CHANNEL_CAPABILITIES : PORT_CAPABILITIES,
   )
-  const controlPolicy = evaluateControlPolicy({
+  const controlPolicy = useMemo(() => evaluateControlPolicy({
     plan: previewPlan, targets: capabilityTargets, states: capabilityStates,
     operations, fields: controls, aggregate, membership,
-  })
-  const recheckPolicy = () => evaluateControlPolicy({
-    plan: previewPlan, targets: capabilityTargets, states: capabilityStates,
-    operations, fields: controls, aggregate, membership,
-  })
+  }), [aggregate, capabilityStates, capabilityTargets, controls, membership, operations, previewPlan])
   const changedCapabilities: Record<string, readonly CapabilityId[]> = {}
   if (aggregate) {
     const ids = [...new Set(proposed.flatMap(({ changes }) => changes
@@ -135,9 +134,7 @@ export function PortEditor({ title, targets, fields, plan, path, issues, focus, 
     <form className="dialog-form port-editor" ref={ref} onSubmit={(event) => {
       event.preventDefault()
       if (review) {
-        // Recheck the capability control policy against the latest evidence at
-        // the moment the draft is about to change.
-        if (recheckPolicy().hasBlocked) return
+        if (controlPolicy.hasBlocked) return
         commit(proposed.map(({ next }) => next))
       } else { setShowKept(false); setReview(true) }
     }}>

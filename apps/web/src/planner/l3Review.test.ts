@@ -1,4 +1,4 @@
-﻿import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '../api'
 import type { Revision } from './model'
@@ -521,6 +521,36 @@ describe('L3 review data contracts', () => {
     })))
     await expect(fetchValidation(eventId, revisionId, assignmentId)).resolves.toMatchObject({
       validation_scope: 'production', overall_status: 'partial',
+    })
+  })
+
+  it('derives stackIdentity from verified Cisco member PIDs and keeps null software fields null', () => {
+    const plan = structuredClone(revision.plan)
+    plan.physical_devices = [
+      { id: 'c1', vendor: 'cisco', model: 'c9300l-24p-4x', verified_serial: 'SER-1' },
+      { id: 'c2', vendor: 'cisco', model: 'c9300l-24p-4x', verified_serial: 'SER-2' },
+      { id: 'c3', vendor: 'cisco', model: 'c9300l-24p-4x' },
+    ]
+    plan.assignments = [
+      {
+        id: 'core-resolved', hostname: 'Core-Resolved', role: 'core', family: 'catalyst-9300',
+        physical_device_id: 'c1', software: { image: null, license: null },
+      },
+      {
+        id: 'core-unresolved', hostname: 'Core-Unresolved', role: 'core', family: 'catalyst-9300',
+        physical_device_id: 'c1',
+      },
+    ]
+    plan.stacks = [
+      { assignment_id: 'core-resolved', members: [{ physical_device_id: 'c1' }, { physical_device_id: 'c2' }] },
+      { assignment_id: 'core-unresolved', members: [{ physical_device_id: 'c1' }, { physical_device_id: 'c3' }] },
+    ]
+    const cores = coreAssignments(plan)
+    expect(cores.find((item) => item.assignmentId === 'core-resolved')).toMatchObject({
+      stackIdentity: 'resolved', image: null, license: null,
+    })
+    expect(cores.find((item) => item.assignmentId === 'core-unresolved')).toMatchObject({
+      stackIdentity: 'unresolved', image: null, license: null,
     })
   })
 })
