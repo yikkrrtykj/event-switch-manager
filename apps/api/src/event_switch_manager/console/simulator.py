@@ -308,7 +308,7 @@ class SimulatedConsoleTransport:
         self._queue.clear()
         self._data_available.clear()
         self._stage = "username"
-        self._enqueue("Cisco console simulator fixture\nUsername: ")
+        self._enqueue("Username: ")
 
     def close(self) -> None:
         self._closed = True
@@ -357,6 +357,7 @@ class SimulatedConsoleTransport:
                 self._stage = "privileged-exec"
                 self._enqueue(self.profile.hostname + "#\n")
             else:
+                self._stage = "user-exec"
                 self._enqueue("% Access denied\n" + self.profile.hostname + ">\n")
             return
         if self._stage == "paging":
@@ -422,9 +423,9 @@ class SimulatedConsoleTransport:
 
 
 def _query_for_command(command: str, family: DeviceFamily) -> ConsoleQuery | None:
-    for query in supported_queries(family):
-        from .allowlist import resolve_query
+    from .allowlist import resolve_query
 
+    for query in supported_queries(family):
         if resolve_query(family, query).command == command:
             return query
     return None

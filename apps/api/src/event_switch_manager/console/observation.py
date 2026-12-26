@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from event_switch_manager.cisco_catalog import PROFILES
@@ -28,6 +29,7 @@ from .models import (
     ConsoleSource,
     ConsoleStackMember,
     ConsoleStorageEntry,
+    LabProvenance,
     LicenseFeature,
     LicenseObservation,
     ObservationCompleteness,
@@ -36,18 +38,19 @@ from .models import (
 )
 from .redaction import redact_console_output
 from .session import (
+    ConsoleOperatorAbort,
     ConsoleSession,
     ConsoleTimeout,
     DiscoveryCancelled,
     DiscoveryTimeout,
     UnexpectedAuthPrompt,
 )
+from .transport import TransportDisconnected
 
 _MODEL = re.compile(r"(?im)^cisco\s+([A-Za-z0-9][A-Za-z0-9-]*)\s+\([^)]*\)\s+processor")
-_VERSION = re.compile(
-    r"(?im)^(?:Cisco IOS XE Software, Version|Cisco IOS Software.*?Version)"
-    r"\s+([^\s,]+)",
-)
+_VERSION_IOS = re.compile(r"(?im)^Cisco IOS Software.*?Version\s+([^\s,]+)")
+_VERSION_IOS_XE = re.compile(r"(?im)^Cisco IOS XE Software, Version\s+([^\s,]+)")
+_IOS_XE_DOTTED = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _PID = re.compile(r"(?im)^PID:\s*([^,\s]+)")
 _SERIAL = re.compile(r"(?im)^Processor board ID\s*([^\s,]+)")
 _SERIAL_INVENTORY = re.compile(r"(?im)\bSN:\s*([^\s,]+)")
@@ -63,13 +66,15 @@ _LICENSE_PERIOD = re.compile(r"(?im)^\s*Period left\s*:\s*([^\n]+)")
 _LICENSE_NEXT = re.compile(r"(?im)^\s*Next reboot license level\s*:\s*([^\n]+)")
 _BOOT = re.compile(r"(?im)^BOOT variable\s*=\s*([^;\n]+)")
 _BOOT_MEMBER = re.compile(r"(?im)^Switch\s+(\d+)\s*$")
+_BOOT_NEXT_RELOAD = re.compile(r"(?im)^Boot Variables on next reload\s*:")
 _BOOT_FIELD = re.compile(
     r"(?im)^\s*(BOOT path-list|BOOT variable|Config file|CONFIG_FILE variable|"
     r"Private Config file|PRIVATE_CONFIG_FILE variable|Manual Boot|Enable Break)"
     r"\s*[:=]\s*([^\n]*)",
 )
 _INTERFACE = re.compile(
-    r"^(?P<name>(?:Gi|Te|Twe|Fa|Et|Po|Vl|Lo|Nu)[A-Za-z0-9/.-]*)\s+(?P<rest>.*)$",
+    r"^(?P<name>(?:Gi|Te|Twe|Tw|Fa|Et|Fo|Hu|Ap|Po|Vl|Lo|Nu)"
+    r"[A-Za-z0-9/.-]*\d[A-Za-z0-9/.-]*)\s+(?P<rest>.*)$",
     re.IGNORECASE,
 )
 _STACK_ROW = re.compile(
@@ -81,9 +86,11 @@ _STACK_REAL = re.compile(
     r"^(?P<star>\*)?(?P<number>\d+)\s+"
     r"(?P<role>Master|Member|Active|Standby|Unassigned)\s+"
     r"(?P<mac>(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}|\S+)\s+"
-    r"(?P<priority>\d+)\s+(?P<hardware>V?\d+)\s+(?P<state>\w+)\s*$",
+    r"(?P<priority>\d+)\s+(?P<hardware>[A-Za-z0-9/.-]+)\s+"
+    r"(?P<state>[A-Za-z][A-Za-z0-9/ -]*?)\s*$",
     re.IGNORECASE,
 )
+_STORAGE_SIZES = re.compile(r"^\*?\s*(\d+|-)\s+(\d+|-)\s+")
 _STORAGE_PREFIX = re.compile(r"\b([A-Za-z][A-Za-z0-9_.-]*:)")
 _STORAGE_TYPES = frozenset({
     "flash", "nvram", "disk", "tftp", "ftp", "http", "https", "usbflash", "bsl",
@@ -119,6 +126,20 @@ class IdentityConflict(ObservationError):
 def _first(pattern: re.Pattern[str], text: str) -> str | None:
     match = pattern.search(text)
     return match.group(1).strip() if match else None
+
+
+def _extract_software_version(version_output: str) -> str | None:
+    return _first(_VERSION_IOS, version_output) or _first(_VERSION_IOS_XE, version_output)
+
+
+def _normalize_ios_xe_version(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    match = _IOS_XE_DOTTED.match(stripped)
+    if match is None:
+        return stripped
+    return f"{int(match.group(1))}.{int(match.group(2))}.{int(match.group(3))}"
 
 
 def _family(pid: str | None) -> DeviceFamily | None:
@@ -240,8 +261,9 @@ def _license_info(version_output: str, license_output: str | None) -> LicenseObs
         None,
     )
     status = "; ".join(types + statuses) or None
+    active_set = {feature.casefold() for feature in active}
     ambiguous = bool(
-        (declared and observed and declared.casefold() not in observed.casefold())
+        (declared and active and declared.casefold() not in active_set)
         or (declared and features and not active)
     )
     return LicenseObservation(
@@ -257,7 +279,7 @@ def _license_info(version_output: str, license_output: str | None) -> LicenseObs
 
 _INTERFACE_STATUSES = frozenset({
     "connected", "notconnect", "disabled", "err-disabled", "monitoring",
-    "suspended", "down", "up", "inactive",
+    "suspended", "down", "up", "inactive", "sfpabsent",
 })
 _INTERFACE_NAME = re.compile(
     r"^(?P<prefix>Gi|Te|Twe|Fa|Et|Po|Vl|Lo|Nu)(?P<member>\d+)/"
@@ -279,12 +301,20 @@ def _interfaces(output: str | None) -> tuple[ConsoleInterface, ...]:
             continue
         rest = match.group("rest")
         lower_rest = rest.casefold()
-        status = next(
-            (part.casefold() for part in rest.split()
-             if part.casefold() in _INTERFACE_STATUSES),
-            None,
+        tokens = rest.split()
+        status_index: int | None = None
+        status: str | None = None
+        for idx in range(len(tokens) - 1, -1, -1):
+            candidate = tokens[idx].casefold()
+            if candidate in _INTERFACE_STATUSES:
+                status_index = idx
+                status = candidate
+                break
+        tail = (
+            " ".join(tokens[status_index + 1:]).casefold()
+            if status_index is not None else lower_rest
         )
-        present = "not present" not in lower_rest
+        present = "not present" not in tail and status != "sfpabsent"
         physical = not name.casefold().startswith(("po", "vl", "lo", "nu"))
         member: int | None = None
         port_index: int | None = None
@@ -293,9 +323,9 @@ def _interfaces(output: str | None) -> tuple[ConsoleInterface, ...]:
             member = int(name_match.group("member"))
             port_index = int(name_match.group("index"))
         medium = None
-        if "sfp" in lower_rest or "1000base" in lower_rest and "10/100/1000" not in lower_rest:
+        if "sfp" in tail or ("1000base" in tail and "10/100/1000" not in tail):
             medium = "sfp"
-        elif "10/100/1000" in lower_rest:
+        elif "10/100/1000" in tail:
             medium = "copper"
         values.setdefault(name, ConsoleInterface(
             name=name,
@@ -309,6 +339,20 @@ def _interfaces(output: str | None) -> tuple[ConsoleInterface, ...]:
     return tuple(values.values())
 
 
+def _match_stack_module_member(lower_name: str) -> int | None:
+    patterns = (
+        r"(?:switch|member)\s+(\d+).*?(?:flexstack|stack).*?module",
+        r"(?:switch|member)\s+(\d+).*?module.*?(?:flexstack|stack)",
+        r"(?:flexstack|stack).*?module.*?(?:switch|member)\s+(\d+)",
+        r"module.*?(?:flexstack|stack).*?(?:switch|member)\s+(\d+)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, lower_name)
+        if match is not None:
+            return int(match.group(1))
+    return None
+
+
 def _inventory_members(output: str) -> tuple[ConsoleInventoryMember, ...]:
     components = _inventory_components(output)
     modules: dict[int, _InventoryComponent] = {}
@@ -318,12 +362,9 @@ def _inventory_members(output: str) -> tuple[ConsoleInventoryMember, ...]:
     seen_module_serials: set[str] = set()
     for component in components:
         lower = component.name.casefold()
-        module_match = re.search(r"(?:switch|member)\s+(\d+).*module", lower)
-        if module_match is None:
-            module_match = re.search(r"module.*(?:switch|member)\s+(\d+)", lower)
-        if module_match is not None:
-            member = int(module_match.group(1))
-            if member in modules:
+        module_member = _match_stack_module_member(lower)
+        if module_member is not None:
+            if module_member in modules:
                 raise IdentityConflict("duplicate stack module member")
             if (
                 component.serial is not None
@@ -332,14 +373,20 @@ def _inventory_members(output: str) -> tuple[ConsoleInventoryMember, ...]:
                 raise IdentityConflict("duplicate stack module serial")
             if component.serial is not None:
                 seen_module_serials.add(component.serial.casefold())
-            modules[member] = component
+            modules[module_member] = component
             continue
         if component.name.isdigit():
             member = int(component.name)
         elif lower == "chassis":
             member = 1
         else:
-            continue
+            switch_match = (
+                re.fullmatch(r"switch\s+(\d+)(?:\s+chassis)?", lower)
+                if "module" not in lower else None
+            )
+            if switch_match is None:
+                continue
+            member = int(switch_match.group(1))
         if member in seen_members:
             raise IdentityConflict("duplicate inventory chassis member")
         seen_members.add(member)
@@ -440,29 +487,36 @@ def _boot_info(output: str | None) -> tuple[ConsoleBootEntry, ...]:
         return ()
     values: dict[int | None, dict[str, str]] = {}
     current_member: int | None = None
+    in_next_reload = False
     for line in output.splitlines():
         stripped = line.strip()
         member_match = _BOOT_MEMBER.match(stripped)
         if member_match is not None:
             current_member = int(member_match.group(1))
+            in_next_reload = False
             values.setdefault(current_member, {})
+            continue
+        if _BOOT_NEXT_RELOAD.match(stripped):
+            in_next_reload = True
+            continue
+        if in_next_reload:
             continue
         field = _BOOT_FIELD.match(stripped)
         if field is None:
             continue
-        key = field.group(1).strip()
+        key = field.group(1).strip().casefold()
         value = field.group(2).strip().rstrip(";")
         fields = values.setdefault(current_member, {})
-        if key in {"BOOT path-list", "BOOT variable"}:
+        if key in {"boot path-list", "boot variable"}:
             fields["boot_path_list"] = value
             fields["boot_variable"] = value
-        elif key in {"Config file", "CONFIG_FILE variable"}:
+        elif key in {"config file", "config_file variable"}:
             fields["config_file"] = value
-        elif key in {"Private Config file", "PRIVATE_CONFIG_FILE variable"}:
+        elif key in {"private config file", "private_config_file variable"}:
             fields["private_config_file"] = value
-        elif key == "Manual Boot":
+        elif key == "manual boot":
             fields["manual_boot"] = value
-        elif key == "Enable Break":
+        elif key == "enable break":
             fields["enable_break"] = value
     result: list[ConsoleBootEntry] = []
     for member, fields in values.items():
@@ -494,7 +548,17 @@ def _storage_entries(output: str | None) -> tuple[ConsoleStorageEntry, ...]:
         prefixes = tuple(dict.fromkeys(_STORAGE_PREFIX.findall(stripped)))
         if not prefixes:
             continue
-        numbers = re.findall(r"\b(\d+)\b", stripped)
+        size_match = _STORAGE_SIZES.match(stripped)
+        total_bytes = (
+            int(size_match.group(1))
+            if size_match is not None and size_match.group(1).isdigit()
+            else None
+        )
+        free_bytes = (
+            int(size_match.group(2))
+            if size_match is not None and size_match.group(2).isdigit()
+            else None
+        )
         tokens = [token.casefold() for token in stripped.split()]
         file_type = next(
             (token for token in tokens if token in _STORAGE_TYPES), None,
@@ -503,8 +567,8 @@ def _storage_entries(output: str | None) -> tuple[ConsoleStorageEntry, ...]:
             (token for token in tokens if token in {"rw", "ro", "wo"}), None,
         )
         entry = ConsoleStorageEntry(
-            total_bytes=int(numbers[0]) if numbers else None,
-            free_bytes=int(numbers[1]) if len(numbers) > 1 else None,
+            total_bytes=total_bytes,
+            free_bytes=free_bytes,
             file_type=file_type,
             flags=flags,
             prefixes=prefixes,
@@ -545,17 +609,13 @@ def _storage_from_entries(entries: tuple[ConsoleStorageEntry, ...]) -> tuple[str
     ))
 
 
-def _result_text(results: tuple[ConsoleQueryResult, ...], query: ConsoleQuery) -> str | None:
-    return next(
-        (item.output for item in results if item.query is query and item.status is QueryStatus.OK),
-        None,
-    )
-
-
 def _failure_status(exc: Exception) -> QueryStatus:
-    if isinstance(exc, ConsoleTimeout):
+    cause = exc.__cause__
+    if isinstance(exc, TransportDisconnected) or isinstance(cause, TransportDisconnected):
+        return QueryStatus.DISCONNECTED
+    if isinstance(exc, ConsoleTimeout) or isinstance(cause, ConsoleTimeout):
         return QueryStatus.TIMEOUT
-    if isinstance(exc, UnexpectedAuthPrompt):
+    if isinstance(exc, UnexpectedAuthPrompt) or isinstance(cause, UnexpectedAuthPrompt):
         return QueryStatus.INCOMPLETE
     return QueryStatus.FAILED
 
@@ -578,6 +638,10 @@ def _incomplete_evidence(
     session: ConsoleSession,
     results: tuple[ConsoleQueryResult, ...],
     reason: str,
+    *,
+    lab_provenance: LabProvenance | None = None,
+    failure_stage: str | None = None,
+    failure_code: str | None = None,
 ) -> ConsoleEvidence:
     observation = ConsoleObservation(
         source=session.source,
@@ -585,11 +649,14 @@ def _incomplete_evidence(
         port_identity=session.port_identity,
         unknown_fields=(reason,),
         completeness=ObservationCompleteness.INCOMPLETE,
+        failure_stage=failure_stage,
+        failure_code=failure_code,
     )
     return build_evidence(
         observation,
         results,
         fixture_id=session.fixture_id,
+        lab_provenance=lab_provenance,
     )
 
 
@@ -602,88 +669,248 @@ class CiscoObservationAdapter:
         *,
         deadline_seconds: float = 30.0,
         cancel_event: threading.Event | None = None,
+        expected_pid: str | None = None,
+        expected_release: str | None = None,
+        query_hook: Callable[[ConsoleQuery, ConsoleQueryResult], None] | None = None,
+        lab_provenance: LabProvenance | None = None,
+        partial_evidence_callback: (
+            Callable[[ConsoleObservation, tuple[ConsoleQueryResult, ...]], None] | None
+        ) = None,
     ) -> ConsoleEvidence:
         session.start_discovery(
             deadline_seconds=deadline_seconds,
             cancel_event=cancel_event,
         )
         try:
-            return self._observe(session)
+            return self._observe(
+                session,
+                expected_pid=expected_pid,
+                expected_release=expected_release,
+                query_hook=query_hook,
+                lab_provenance=lab_provenance,
+                partial_evidence_callback=partial_evidence_callback,
+            )
         finally:
             session.end_discovery()
 
-    def _observe(self, session: ConsoleSession) -> ConsoleEvidence:
+    def _run_bootstrap_query(
+        self,
+        session: ConsoleSession,
+        query: ConsoleQuery,
+        command: str,
+        results: list[ConsoleQueryResult],
+        lab_provenance: LabProvenance | None,
+    ) -> ConsoleQueryResult | ConsoleEvidence:
+        try:
+            result = session.query_result(query)
+        except (ConsoleOperatorAbort, DiscoveryCancelled, DiscoveryTimeout):
+            raise
+        except Exception as exc:
+            if session.is_cancelled:
+                raise DiscoveryCancelled("console discovery cancelled") from exc
+            status = _failure_status(exc)
+            last_results = session.last_results
+            if last_results and last_results[-1].query is query:
+                failed = last_results[-1].model_copy(update={"status": status})
+            else:
+                failed = _failed_result(query, command, status)
+            failure = session.last_failure or {}
+            return _incomplete_evidence(
+                session,
+                (*results, failed),
+                "bootstrap-query-failed",
+                lab_provenance=lab_provenance,
+                failure_stage=str(failure.get("stage") or "query"),
+                failure_code=str(failure.get("code") or type(exc).__name__),
+            )
+        results.append(result)
+        return result
+
+    def _emit_partial(
+        self,
+        partial_evidence_callback: (
+            Callable[[ConsoleObservation, tuple[ConsoleQueryResult, ...]], None] | None
+        ),
+        session: ConsoleSession,
+        results: list[ConsoleQueryResult],
+        *,
+        family: DeviceFamily | None,
+        exact_pid: str | None,
+        serial: str | None,
+        software_version: str | None,
+        reason: str,
+    ) -> None:
+        if partial_evidence_callback is None:
+            return
+        observation = ConsoleObservation(
+            source=session.source,
+            session_identity=session.session_identity,
+            port_identity=session.port_identity,
+            family=family,
+            hardware_model=exact_pid,
+            exact_pid=exact_pid,
+            serial_number=serial,
+            software_version=software_version,
+            unknown_fields=(reason,),
+            completeness=ObservationCompleteness.PARTIAL,
+        )
+        partial_evidence_callback(observation, tuple(results))
+
+    def _run_extended_queries(
+        self,
+        session: ConsoleSession,
+        profile: object,
+        supported_list: tuple[ConsoleQuery, ...],
+        results: list[ConsoleQueryResult],
+        unknown: list[str],
+        query_hook: Callable[[ConsoleQuery, ConsoleQueryResult], None] | None,
+    ) -> tuple[dict[ConsoleQuery, str], bool]:
+        outputs: dict[ConsoleQuery, str] = {}
+        failed_query = False
+        for query in supported_list:
+            if query in {ConsoleQuery.VERSION, ConsoleQuery.INVENTORY}:
+                continue
+            try:
+                result = session.query_result(query)
+            except (ConsoleOperatorAbort, DiscoveryCancelled, DiscoveryTimeout):
+                raise
+            except Exception as exc:
+                if session.is_cancelled:
+                    raise DiscoveryCancelled("console discovery cancelled") from exc
+                spec = resolve_query_for_profile(profile, query)  # type: ignore[arg-type]
+                last_results = session.last_results
+                failure_status = _failure_status(exc)
+                if last_results and last_results[-1].query is query:
+                    results.append(
+                        last_results[-1].model_copy(update={"status": failure_status}),
+                    )
+                else:
+                    results.append(_failed_result(query, spec.command, failure_status))
+                unknown.append(query.value)
+                failed_query = True
+                break
+            results.append(result)
+            if query_hook is not None:
+                query_hook(query, result)
+            outputs[query] = result.output
+        return outputs, failed_query
+
+    def _observe(
+        self,
+        session: ConsoleSession,
+        *,
+        expected_pid: str | None = None,
+        expected_release: str | None = None,
+        query_hook: Callable[[ConsoleQuery, ConsoleQueryResult], None] | None = None,
+        lab_provenance: LabProvenance | None = None,
+        partial_evidence_callback: (
+            Callable[[ConsoleObservation, tuple[ConsoleQueryResult, ...]], None] | None
+        ) = None,
+    ) -> ConsoleEvidence:
         results: list[ConsoleQueryResult] = []
         bootstrap_commands = {
             query: resolve_query(None, query).command
             for query in (ConsoleQuery.VERSION, ConsoleQuery.INVENTORY)
         }
-        try:
-            version_result = session.query_result(ConsoleQuery.VERSION)
-            results.append(version_result)
-            inventory_result = session.query_result(ConsoleQuery.INVENTORY)
-            results.append(inventory_result)
-        except (DiscoveryCancelled, DiscoveryTimeout):
-            raise
-        except Exception as exc:
-            status = _failure_status(exc)
-            failed = _failed_result(
-                ConsoleQuery.VERSION
-                if not results
-                else ConsoleQuery.INVENTORY,
-                bootstrap_commands[
-                    ConsoleQuery.VERSION
-                    if not results
-                    else ConsoleQuery.INVENTORY
-                ],
-                status,
-            )
-            return _incomplete_evidence(
-                session, (*results, failed), "bootstrap-query-failed",
-            )
+        version_step = self._run_bootstrap_query(
+            session, ConsoleQuery.VERSION, bootstrap_commands[ConsoleQuery.VERSION],
+            results, lab_provenance,
+        )
+        if isinstance(version_step, ConsoleEvidence):
+            return version_step
+        version_result = version_step
+        if query_hook is not None:
+            query_hook(ConsoleQuery.VERSION, version_result)
+
+        inventory_step = self._run_bootstrap_query(
+            session, ConsoleQuery.INVENTORY, bootstrap_commands[ConsoleQuery.INVENTORY],
+            results, lab_provenance,
+        )
+        if isinstance(inventory_step, ConsoleEvidence):
+            return inventory_step
+        inventory_result = inventory_step
+        if query_hook is not None:
+            query_hook(ConsoleQuery.INVENTORY, inventory_result)
 
         version_output = version_result.output
         inventory_output = inventory_result.output
         version_model = _first(_MODEL, version_output)
-        inventory_members = _inventory_members(inventory_output)
+        version_serial = _first(_SERIAL, version_output)
+        software_version = _extract_software_version(version_output)
+        try:
+            inventory_members = _inventory_members(inventory_output)
+        except IdentityConflict:
+            self._emit_partial(
+                partial_evidence_callback, session, results,
+                family=_family(version_model), exact_pid=version_model,
+                serial=version_serial, software_version=software_version,
+                reason="identity-conflict-inventory",
+            )
+            raise
         inventory_pids = {
             item.pid.upper() for item in inventory_members if item.pid is not None
         }
-        if len(inventory_pids) > 1:
-            raise IdentityConflict("multiple chassis PIDs in inventory")
         inventory_pid = next(iter(inventory_pids), None)
         exact_pid = inventory_pid or version_model
+        inventory_serials = {
+            item.serial_number.casefold()
+            for item in inventory_members if item.serial_number is not None
+        }
+        family = _family(exact_pid)
+        partial_serial = (
+            inventory_members[0].serial_number
+            if len(inventory_members) == 1 else version_serial
+        )
+
+        def retain_partial(reason: str) -> None:
+            self._emit_partial(
+                partial_evidence_callback, session, results,
+                family=family, exact_pid=exact_pid,
+                serial=partial_serial, software_version=software_version,
+                reason=reason,
+            )
+
+        if len(inventory_pids) > 1:
+            retain_partial("identity-conflict-multiple-pids")
+            raise IdentityConflict("multiple chassis PIDs in inventory")
         if (
             version_model is not None
             and inventory_pid is not None
             and version_model.upper() != inventory_pid.upper()
         ):
+            retain_partial("identity-conflict-fields")
             raise IdentityConflict("console identity fields conflict")
-        version_serial = _first(_SERIAL, version_output)
-        inventory_serials = {
-            item.serial_number.casefold()
-            for item in inventory_members if item.serial_number is not None
-        }
         if (
             version_serial is not None
             and inventory_serials
             and version_serial.casefold() not in inventory_serials
         ):
+            retain_partial("identity-conflict-serials")
             raise IdentityConflict("version and inventory serials conflict")
-        family = _family(exact_pid)
-        software_version = _first(_VERSION, version_output)
         profile = None
-        if exact_pid is not None and software_version is not None:
+        normalized_release = _normalize_ios_xe_version(software_version)
+        if exact_pid is not None and normalized_release is not None:
             try:
-                profile = resolve_profile(exact_pid, software_version)
+                profile = resolve_profile(exact_pid, normalized_release)
             except ProfileNotVerified:
                 profile = None
         if profile is not None:
             session.set_profile(profile)
+        if expected_pid is not None and (
+            exact_pid is None or exact_pid.upper() != expected_pid.upper()
+        ):
+            retain_partial("identity-conflict-expected-pid")
+            raise IdentityConflict("observed PID does not match the authorized target")
+        normalized_expected = _normalize_ios_xe_version(expected_release)
+        if normalized_expected is not None and (
+            normalized_release is None
+            or normalized_release.casefold() != normalized_expected.casefold()
+        ):
+            retain_partial("identity-conflict-expected-release")
+            raise IdentityConflict("observed release does not match the authorized target")
+
         unknown: list[str] = []
-        serial = None
-        if len(inventory_members) == 1:
-            serial = inventory_members[0].serial_number
+        serial = inventory_members[0].serial_number if len(inventory_members) == 1 else None
         if len(inventory_members) == 1 and serial is None:
             serial = version_serial
         if not inventory_members:
@@ -701,41 +928,20 @@ class CiscoObservationAdapter:
         if profile is None:
             unknown.append("exact-profile")
 
-        license_output: str | None = None
-        interfaces_output: str | None = None
-        stack_output: str | None = None
-        boot_output: str | None = None
-        storage_output: str | None = None
+        supported_list: tuple[ConsoleQuery, ...] = ()
+        supported_set: set[ConsoleQuery] = set()
+        outputs: dict[ConsoleQuery, str] = {}
         unsupported: list[ConsoleQuery] = []
         failed_query = False
         if profile is not None:
-            for query in supported_queries_for_profile(profile):
-                if query in {ConsoleQuery.VERSION, ConsoleQuery.INVENTORY}:
-                    continue
-                try:
-                    result = session.query_result(query)
-                except (DiscoveryCancelled, DiscoveryTimeout):
-                    raise
-                except Exception as exc:
-                    spec = resolve_query_for_profile(profile, query)
-                    results.append(_failed_result(query, spec.command, _failure_status(exc)))
-                    unknown.append(query.value)
-                    failed_query = True
-                    break
-                results.append(result)
-                if query is ConsoleQuery.LICENSE:
-                    license_output = result.output
-                elif query is ConsoleQuery.INTERFACES:
-                    interfaces_output = result.output
-                elif query is ConsoleQuery.STACK:
-                    stack_output = result.output
-                elif query is ConsoleQuery.BOOT:
-                    boot_output = result.output
-                elif query is ConsoleQuery.STORAGE:
-                    storage_output = result.output
+            supported_list = supported_queries_for_profile(profile)
+            supported_set = set(supported_list)
+            outputs, failed_query = self._run_extended_queries(
+                session, profile, supported_list, results, unknown, query_hook,
+            )
             unsupported = [
                 query for query in QUERY_SPECS[profile.family]
-                if query not in supported_queries_for_profile(profile)
+                if query not in supported_set
             ]
             if family is DeviceFamily.CATALYST_C1000:
                 # C1000 show license returns an Incomplete command in the
@@ -744,13 +950,23 @@ class CiscoObservationAdapter:
         else:
             unknown.extend(("license", "interfaces", "stack", "boot", "storage"))
 
+        license_output = outputs.get(ConsoleQuery.LICENSE)
+        interfaces_output = outputs.get(ConsoleQuery.INTERFACES)
+        stack_output = outputs.get(ConsoleQuery.STACK)
+        boot_output = outputs.get(ConsoleQuery.BOOT)
+        storage_output = outputs.get(ConsoleQuery.STORAGE)
+
         license_info = _license_info(version_output, license_output)
         if license_output is not None and not license_info.features:
             unknown.append("license-feature-missing")
         if license_info.ambiguous:
             unknown.append("license-declared-observed-mismatch")
         interfaces = _interfaces(interfaces_output)
-        stack = _stack(stack_output, inventory_members)
+        try:
+            stack = _stack(stack_output, inventory_members)
+        except IdentityConflict:
+            retain_partial("identity-conflict-stack")
+            raise
         if stack:
             master = next(
                 (member for member in stack
@@ -776,11 +992,13 @@ class CiscoObservationAdapter:
         if any(entry.alias_conflict for entry in storage_entries):
             unknown.append("storage-alias-conflict")
         if profile is not None:
-            supported = set(supported_queries_for_profile(profile))
-            if ConsoleQuery.INTERFACES in supported and not interfaces:
+            if ConsoleQuery.INTERFACES in supported_set and not interfaces:
                 unknown.append("interfaces")
             if (
-                session.source is ConsoleSource.RECORDED_FIXTURE
+                session.source in {
+                    ConsoleSource.RECORDED_FIXTURE,
+                    ConsoleSource.AUTHORIZED_LIVE_LAB,
+                }
                 and profile.exact_pid in PROFILES
                 and interfaces
             ):
@@ -793,17 +1011,17 @@ class CiscoObservationAdapter:
                     # describes expected capacity, which must not be fabricated
                     # into observed interfaces.
                     unknown.append("interfaces-partial")
-            if ConsoleQuery.STACK in supported and not stack:
+            if ConsoleQuery.STACK in supported_set and not stack:
                 unknown.append("stack")
             boot_has_path = any(
                 entry.boot_path_list or entry.boot_variable
                 for entry in boot_entries
             )
-            if ConsoleQuery.BOOT in supported and not boot_has_path:
+            if ConsoleQuery.BOOT in supported_set and not boot_has_path:
                 unknown.append("boot")
-            if ConsoleQuery.STORAGE in supported and not storage_entries:
+            if ConsoleQuery.STORAGE in supported_set and not storage_entries:
                 unknown.append("storage")
-            if ConsoleQuery.LICENSE in supported and not license_info.features:
+            if ConsoleQuery.LICENSE in supported_set and not license_info.features:
                 unknown.append("license")
             if stack and any(
                 (member.state or "").casefold() != "ready" for member in stack
@@ -855,12 +1073,21 @@ class CiscoObservationAdapter:
             storage=storage,
             unknown_fields=tuple(sorted(set(unknown))),
             completeness=completeness,
+            failure_stage=(
+                str((session.last_failure or {}).get("stage") or "query")
+                if failed_query else None
+            ),
+            failure_code=(
+                str((session.last_failure or {}).get("code") or "query-failed")
+                if failed_query else None
+            ),
         )
         return build_evidence(
             observation,
             tuple(results),
             fixture_id=session.fixture_id,
             unsupported_queries=tuple(unsupported),
+            lab_provenance=lab_provenance,
         )
 
     def discover(self, console: ConsoleEngine) -> SwitchObservation:

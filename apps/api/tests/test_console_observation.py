@@ -285,7 +285,10 @@ def test_query_timeout_becomes_partial_evidence_without_further_commands() -> No
         timeout_commands=frozenset({ConsoleQuery.LICENSE}),
     )
     session = ConsoleSession(
-        transport, lease_manager=ConsoleLeaseManager(), timeout=0.2,
+        transport,
+        lease_manager=ConsoleLeaseManager(),
+        timeout=0.2,
+        startup_quiet_seconds=0.05,
     )
     session.open(CREDS)
     evidence = CiscoObservationAdapter().observe(session)
@@ -433,3 +436,183 @@ def test_evidence_contains_query_results_but_no_live_source() -> None:
     }
     assert all(item.command.startswith("show ") for item in evidence.query_results)
     assert evidence.source is not ConsoleSource.LIVE_DEVICE
+
+
+def test_observation_normalizes_ios_xe_dotted_release() -> None:
+    from event_switch_manager.console.allowlist import resolve_profile
+    from event_switch_manager.console.observation import (
+        _extract_software_version,
+        _normalize_ios_xe_version,
+    )
+
+    version = (
+        "Cisco IOS XE Software, Version 17.12.04\n"
+        "cisco C9300-24P (X86) processor\n"
+    )
+    raw = _extract_software_version(version)
+    assert raw == "17.12.04"
+    normalized = _normalize_ios_xe_version(raw)
+    assert normalized == "17.12.4"
+    profile = resolve_profile("C9300-24P", normalized)
+    assert profile.release == "17.12.4"
+
+
+def test_license_info_uses_exact_active_feature_set() -> None:
+    from event_switch_manager.console.observation import _license_info
+
+    info = _license_info(
+        "License Level: ipbase\n",
+        "Index 1 Feature: ipbasek9\n  License State: Active, In Use\n",
+    )
+    assert info.ambiguous is True
+
+
+def test_interfaces_parses_status_from_right_and_tail_fields_only() -> None:
+    from event_switch_manager.console.observation import _interfaces
+
+    parsed = _interfaces(
+        "Gi1/0/1  desc disabled sfp  connected  1  a-full  a-1000  10/100/1000BaseTX\n"
+        "Gi1/0/2  uplink             sfpAbsent  1  auto    auto    unknown\n"
+    )
+    by_name = {item.name: item for item in parsed}
+    assert by_name["Gi1/0/1"].status == "connected"
+    assert by_name["Gi1/0/1"].medium == "copper"
+    assert by_name["Gi1/0/1"].present is True
+    assert by_name["Gi1/0/2"].status == "sfpabsent"
+    assert by_name["Gi1/0/2"].present is False
+
+
+def test_inventory_members_handles_switch_chassis_and_ignores_uplink_modules() -> None:
+    from event_switch_manager.console.observation import _inventory_members
+
+    members = _inventory_members(
+        'NAME: "Switch 1", DESCR: "Chassis"\n'
+        "PID: C9300-24T , VID: V01 , SN: ABC111\n"
+        'NAME: "Switch 1 - Fixed Uplink Module", DESCR: "Fixed Uplink"\n'
+        "PID: C9300-NM-4G , VID: V01 , SN: UPL111\n"
+        'NAME: "FRU Uplink Module", DESCR: "Uplink"\n'
+        "PID: C9300-NM-8X , VID: V01 , SN: UPL222\n"
+    )
+    assert len(members) == 1
+    assert members[0].member == 1
+    assert members[0].pid == "C9300-24T"
+
+
+def test_boot_info_ignores_next_reload_and_handles_casefold_keys() -> None:
+    from event_switch_manager.console.observation import _boot_info
+
+    entries = _boot_info(
+        "Switch 1\n"
+        "boot variable = flash:current.bin;\n"
+        "Boot Variables on next reload:\n"
+        "BOOT variable = flash:next.bin;\n"
+    )
+    assert len(entries) == 1
+    assert entries[0].boot_variable == "flash:current.bin"
+
+
+def test_storage_entries_does_not_parse_prefix_digit_as_size() -> None:
+    from event_switch_manager.console.observation import _storage_entries
+
+    entries = _storage_entries("- - opaque rw flash-2:\n")
+    assert len(entries) == 1
+    assert entries[0].total_bytes is None
+    assert entries[0].free_bytes is None
+    assert entries[0].prefixes == ("flash-2:",)
+
+
+def test_live_lab_source_emits_interfaces_partial() -> None:
+    from event_switch_manager.console.models import (
+        ConsoleQueryResult,
+        LabProvenance,
+        QueryStatus,
+    )
+
+    class _PartialLiveSession:
+        source = ConsoleSource.AUTHORIZED_LIVE_LAB
+        session_identity = "lab"
+        port_identity = "usb:test"
+        fixture_id = None
+        is_cancelled = False
+        last_failure: dict[str, object] | None = None
+        last_results: tuple[ConsoleQueryResult, ...] = ()
+
+        def start_discovery(self, **_: object) -> None:
+            return
+
+        def end_discovery(self) -> None:
+            return
+
+        def set_profile(self, _profile: object) -> None:
+            return
+
+        def query_result(self, query: ConsoleQuery) -> ConsoleQueryResult:
+            outputs = {
+                ConsoleQuery.VERSION: (
+                    "Cisco IOS Software, C1000 Software, Version 15.2(7)E2\n"
+                    "cisco C1000-16T-2G-L (ARM) processor\n"
+                ),
+                ConsoleQuery.INVENTORY: (
+                    'NAME: "1", DESCR: "C1000-16T-2G-L"\n'
+                    "PID: C1000-16T-2G-L , VID: V01 , SN: LIVE1000\n"
+                ),
+                ConsoleQuery.INTERFACES: (
+                    "Gi1/0/1  desc  connected  1  a-full  a-1000  10/100/1000BaseTX\n"
+                ),
+                ConsoleQuery.BOOT: "BOOT path-list : flash:c1000.bin\n",
+                ConsoleQuery.STORAGE: "123456 65432 flash rw flash:\n",
+            }
+            return ConsoleQueryResult(
+                query=query,
+                command="show version",
+                status=QueryStatus.OK,
+                output=outputs[query],
+            )
+
+    provenance = LabProvenance(
+        experiment_id="exp-1",
+        target="c1000",
+        authorization_digest="0" * 64,
+        expected_pid="C1000-16T-2G-L",
+        expected_release="15.2(7)E2",
+        observed_pid="C1000-16T-2G-L",
+        observed_release="15.2(7)E2",
+        com_endpoint="COM3",
+        adapter_identity_sha256="1" * 64,
+        artifact_sha256="2" * 64,
+        software_git_sha="3" * 40,
+    )
+    evidence = CiscoObservationAdapter().observe(
+        _PartialLiveSession(),  # type: ignore[arg-type]
+        lab_provenance=provenance,
+    )
+    assert "interfaces-partial" in evidence.observation.unknown_fields
+
+
+def test_observation_propagates_discovery_cancelled_when_session_cancelled() -> None:
+    from event_switch_manager.console.session import DiscoveryCancelled
+
+    class _CancelledSession:
+        source = ConsoleSource.SIMULATOR
+        session_identity = "sim"
+        port_identity = "sim:1"
+        fixture_id = None
+        is_cancelled = True
+        last_failure: dict[str, object] | None = None
+        last_results = ()
+
+        def start_discovery(self, **_: object) -> None:
+            return
+
+        def end_discovery(self) -> None:
+            return
+
+        def set_profile(self, _profile: object) -> None:
+            return
+
+        def query_result(self, query: ConsoleQuery) -> ConsoleQueryResult:
+            _ = query
+            raise RuntimeError("cancelled mid-read")
+
+    with pytest.raises(DiscoveryCancelled):
+        CiscoObservationAdapter().observe(_CancelledSession())  # type: ignore[arg-type]

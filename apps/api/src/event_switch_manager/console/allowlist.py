@@ -233,9 +233,8 @@ def _release_in_scope(profile: ConsoleProfile, query: ConsoleQuery) -> bool:
     release = profile.release.casefold()
     if query in {ConsoleQuery.INTERFACES, ConsoleQuery.STACK}:
         if query is ConsoleQuery.STACK:
-            if profile.exact_pid not in PROFILES:
-                return False
-            if not PROFILES[profile.exact_pid].stack_limit:
+            pid_profile = _PROFILE_PIDS.get(profile.exact_pid.upper())
+            if pid_profile is None or not pid_profile.stack_limit:
                 return False
         return release in {
             item.casefold()
@@ -288,14 +287,11 @@ def supported_queries_for_profile(profile: ConsoleProfile) -> tuple[ConsoleQuery
     if not isinstance(profile, ConsoleProfile):
         raise ProfileNotVerified("exact console profile is required")
     profile = validate_profile(profile)
-    allowed: list[ConsoleQuery] = []
-    for query in QUERY_SPECS[profile.family]:
-        try:
-            resolve_query_for_profile(profile, query)
-        except QueryNotAllowed:
-            continue
-        allowed.append(query)
-    return tuple(allowed)
+    return tuple(
+        query
+        for query in QUERY_SPECS[profile.family]
+        if _release_in_scope(profile, query)
+    )
 
 
 def resolve_query(family: DeviceFamily | None, query: ConsoleQuery) -> QuerySpec:

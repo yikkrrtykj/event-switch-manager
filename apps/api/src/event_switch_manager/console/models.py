@@ -36,6 +36,31 @@ class ConsoleSource(StrEnum):
     SIMULATOR = "SIMULATOR"
     RECORDED_FIXTURE = "RECORDED_FIXTURE"
     LIVE_DEVICE = "LIVE_DEVICE"
+    AUTHORIZED_LIVE_LAB = "AUTHORIZED_LIVE_LAB"
+
+
+class LabProvenance(Record):
+    """Evidence provenance for a controlled, authorized read-only lab run."""
+
+    experiment_id: str
+    target: str
+    authorization_digest: str
+    expected_pid: str
+    expected_release: str
+    observed_pid: str | None = None
+    observed_release: str | None = None
+    com_endpoint: str
+    adapter_identity_sha256: str
+    artifact_sha256: str
+    software_git_sha: str
+    operator_confirmed: bool = False
+    cleanup_status: str = "UNKNOWN"
+    completion_policy: str = "operator-assisted"
+    binding_mode: str = "stable-usb"
+    identity_confidence: str = "stable"
+    bluetooth_direction: str | None = None
+    enumerated_bluetooth_direction: str | None = None
+    hardware_evidence: Literal["lab-readonly-unverified"] = "lab-readonly-unverified"
 
 
 class QueryStatus(StrEnum):
@@ -145,6 +170,16 @@ class ConsoleQueryResult(Record):
     command: str
     status: QueryStatus
     output: str = ""
+    duration_seconds: float = 0.0
+    output_bytes: int = 0
+    output_lines: int = 0
+    pagination_events: int = 0
+    completion_status: str = "candidate-quiet-window"
+    command_sent: bool = False
+    sent_bytes: int = 0
+    response_bytes: int = 0
+    failure_stage: str | None = None
+    failure_code: str | None = None
     unknown_fields: tuple[str, ...] = ()
 
 
@@ -173,6 +208,8 @@ class ConsoleObservation(Record):
     unknown_fields: tuple[str, ...] = ()
     completeness: ObservationCompleteness = ObservationCompleteness.INCOMPLETE
     parser_version: Literal["con-01-transcript-v2"] = CONSOLE_PARSER_VERSION
+    failure_stage: str | None = None
+    failure_code: str | None = None
     hardware_verified: Literal[False] = False
     deployment_approved: Literal[False] = False
 
@@ -216,6 +253,7 @@ class ConsoleEvidence(Record):
     observation: ConsoleObservation
     source: ConsoleSource
     fixture_id: str | None = None
+    lab_provenance: LabProvenance | None = None
     query_results: tuple[ConsoleQueryResult, ...] = ()
     unsupported_queries: tuple[ConsoleQuery, ...] = ()
     completeness: ObservationCompleteness = ObservationCompleteness.INCOMPLETE
@@ -249,7 +287,59 @@ def compute_evidence_fingerprint(evidence: ConsoleEvidence) -> str:
         observation.pop("observation_id", None)
         observation.pop("captured_at", None)
         observation.pop("session_identity", None)
+    # Query timing is runtime telemetry, not evidence content.
+    for result in payload.get("query_results", []):
+        if isinstance(result, dict):
+            result.pop("duration_seconds", None)
+            result.pop("output_bytes", None)
+            result.pop("output_lines", None)
+            result.pop("pagination_events", None)
+            result.pop("completion_status", None)
+            result.pop("command_sent", None)
+            result.pop("sent_bytes", None)
+            result.pop("response_bytes", None)
+            result.pop("failure_stage", None)
+            result.pop("failure_code", None)
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+_ALLOWED_SHOW_COMMANDS = frozenset({
+    "show version",
+    "show inventory",
+    "show interfaces status",
+    "show switch",
+    "show license",
+    "show boot",
+    "show file systems",
+})
+
+
+def _is_safe_readonly_command(command: str) -> bool:
+    if not isinstance(command, str):
+        return False
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in command):
+        return False
+    return command in _ALLOWED_SHOW_COMMANDS
+
+
+def _validate_evidence_invariants(
+    *,
+    source: ConsoleSource,
+    observation_source: ConsoleSource,
+    lab_provenance: LabProvenance | None,
+    query_results: tuple[ConsoleQueryResult, ...],
+    unsupported_queries: tuple[ConsoleQuery, ...],
+) -> None:
+    if source is ConsoleSource.LIVE_DEVICE or observation_source is ConsoleSource.LIVE_DEVICE:
+        raise ConsoleEvidenceRejected("live-device-evidence-disabled")
+    if source is ConsoleSource.AUTHORIZED_LIVE_LAB and lab_provenance is None:
+        raise ConsoleEvidenceRejected("authorized-live-lab-evidence-requires-provenance")
+    if lab_provenance is not None and source is not ConsoleSource.AUTHORIZED_LIVE_LAB:
+        raise ConsoleEvidenceRejected("lab-provenance-requires-authorized-live-source")
+    if any(not _is_safe_readonly_command(result.command) for result in query_results):
+        raise ConsoleEvidenceRejected("non-read-only-query-in-evidence")
+    if len(set(unsupported_queries)) != len(unsupported_queries):
+        raise ConsoleEvidenceRejected("duplicate-unsupported-query")
 
 
 def build_evidence(
@@ -258,22 +348,26 @@ def build_evidence(
     *,
     fixture_id: str | None = None,
     unsupported_queries: tuple[ConsoleQuery, ...] = (),
+    lab_provenance: LabProvenance | None = None,
 ) -> ConsoleEvidence:
     """Build immutable read-only evidence.
 
-    LIVE_DEVICE is modeled but rejected in CON-01.  A simulator or recorded
-    fixture never promotes hardware verification or deployment approval.
+    LIVE_DEVICE remains rejected in the product path.  AUTHORIZED_LIVE_LAB is
+    accepted only when an explicit lab provenance envelope is supplied; it is
+    still not hardware verification or deployment approval.
     """
-    if observation.source is ConsoleSource.LIVE_DEVICE:
-        raise ConsoleEvidenceRejected("live-device-evidence-disabled")
-    if any(not result.command.startswith("show ") for result in query_results):
-        raise ConsoleEvidenceRejected("non-read-only-query-in-evidence")
-    if len(set(unsupported_queries)) != len(unsupported_queries):
-        raise ConsoleEvidenceRejected("duplicate-unsupported-query")
+    _validate_evidence_invariants(
+        source=observation.source,
+        observation_source=observation.source,
+        lab_provenance=lab_provenance,
+        query_results=query_results,
+        unsupported_queries=unsupported_queries,
+    )
     evidence = ConsoleEvidence(
         observation=observation,
         source=observation.source,
         fixture_id=fixture_id,
+        lab_provenance=lab_provenance,
         query_results=query_results,
         unsupported_queries=unsupported_queries,
         completeness=observation.completeness,
@@ -286,7 +380,17 @@ def build_evidence(
 
 
 def verify_evidence(evidence: ConsoleEvidence) -> bool:
-    """Recompute a fingerprint and re-check source/completeness consistency."""
+    """Recompute a fingerprint and re-check source, command and invariant consistency."""
+    try:
+        _validate_evidence_invariants(
+            source=evidence.source,
+            observation_source=evidence.observation.source,
+            lab_provenance=evidence.lab_provenance,
+            query_results=evidence.query_results,
+            unsupported_queries=evidence.unsupported_queries,
+        )
+    except ConsoleEvidenceRejected:
+        return False
     return bool(
         evidence.source is evidence.observation.source
         and evidence.completeness is evidence.observation.completeness

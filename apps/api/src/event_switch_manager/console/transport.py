@@ -76,6 +76,9 @@ class ConsoleTransport(Protocol):
     def pending_data(self) -> bool: ...
 
 
+MAX_READ_BYTES = 4096
+
+
 class SerialTransport:
     """Real adapter that cannot open a port unless a live experiment opts in.
 
@@ -99,6 +102,7 @@ class SerialTransport:
         self._allow_live = allow_live
         self._serial: Any = None
         self._is_open = False
+        self._cleanup_required = False
 
     @property
     def port_identity(self) -> str:
@@ -116,10 +120,21 @@ class SerialTransport:
     def is_open(self) -> bool:
         return self._is_open
 
+    @property
+    def cleanup_required(self) -> bool:
+        return self._cleanup_required
+
     def pending_data(self) -> bool:
-        return bool(self._is_open and self._serial is not None and self._serial.in_waiting)
+        if not self._is_open or self._serial is None or self._cleanup_required:
+            return False
+        try:
+            return bool(self._serial.in_waiting)
+        except Exception as exc:
+            raise TransportError("serial-status-failed") from exc
 
     def open(self) -> None:
+        if self._serial is not None or self._cleanup_required:
+            raise TransportError("serial cleanup is required before reopening")
         # Even an accidental allow_live=True cannot authorize a real port in
         # the product tree.  A future live experiment must add a separately
         # reviewed authorization boundary and OS-level exclusivity evidence.
@@ -153,33 +168,51 @@ class SerialTransport:
 
     def close(self) -> None:
         serial_port = self._serial
+        if serial_port is None:
+            self._is_open = False
+            self._cleanup_required = False
+            return
+        try:
+            serial_port.close()
+        except Exception as exc:
+            # Do not clear the handle or claim release until close succeeds.
+            self._cleanup_required = True
+            self._is_open = True
+            raise TransportError("serial-close-failed") from exc
         self._serial = None
         self._is_open = False
-        if serial_port is not None:
-            try:
-                serial_port.close()
-            except Exception as exc:
-                raise TransportError("serial-close-failed") from exc
+        self._cleanup_required = False
 
     def write(self, text: str) -> None:
-        if not self._is_open or self._serial is None:
+        if not self._is_open or self._serial is None or self._cleanup_required:
             raise TransportDisconnected("serial transport is not open")
         if not text:
             return
         try:
-            # No BREAK, DTR/RTS toggle, reload or arbitrary escape sequence is sent.
-            self._serial.write(text.encode("ascii"))
-        except Exception as exc:
-            raise TransportError("serial-write-failed") from exc
+            payload = text.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise TransportError("serial-write-encoding-failed") from exc
+        sent = 0
+        while sent < len(payload):
+            try:
+                # No BREAK, DTR/RTS toggle, reload or arbitrary escape sequence is sent.
+                count = self._serial.write(payload[sent:])
+            except Exception as exc:
+                raise TransportError("serial-write-failed") from exc
+            if not isinstance(count, int) or count <= 0:
+                raise TransportError("serial-partial-write")
+            sent += count
 
     def read_chunk(self, timeout: float) -> str:
-        if not self._is_open or self._serial is None:
+        if not self._is_open or self._serial is None or self._cleanup_required:
             raise TransportDisconnected("serial transport is not open")
         if not 0 < timeout <= 30:
             raise ValueError("read timeout must be in (0, 30] seconds")
         try:
             self._serial.timeout = timeout
-            data = self._serial.read(max(1, self._serial.in_waiting or 1))
+            waiting = int(getattr(self._serial, "in_waiting", 0) or 0)
+            count = min(MAX_READ_BYTES, max(1, waiting))
+            data = self._serial.read(count)
             if not data:
                 return ""
             return str(data.decode("ascii", errors="replace"))
@@ -191,6 +224,7 @@ __all__ = [
     "ConsoleTransport",
     "LIVE_SERIAL_AUTHORIZATION_ENABLED",
     "LiveSerialDisabled",
+    "MAX_READ_BYTES",
     "SerialParameters",
     "SerialTransport",
     "TransportDisconnected",
