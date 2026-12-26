@@ -55,6 +55,13 @@ import {
 } from './managementAuth'
 import type { ManagementReview } from './managementAuth'
 import {
+  TELEMETRY_PROBLEM_KEYS,
+  fetchTelemetryReview,
+  parseTelemetryError,
+  validateTelemetryReview,
+} from './telemetryReview'
+import type { TelemetryReview } from './telemetryReview'
+import {
   canDownloadReviewBundle,
   downloadReviewBundle,
   fetchReviewBundle,
@@ -110,6 +117,13 @@ type ManagementView =
   | { kind: 'invalid'; problems: string[]; review?: ManagementReview }
   | { kind: 'error'; error: PreviewError }
   | { kind: 'ready'; review: ManagementReview }
+
+type TelemetryView =
+  | { kind: 'loading' }
+  | { kind: 'na'; reason: 'platform-not-supported' }
+  | { kind: 'invalid'; problems: string[]; review?: TelemetryReview }
+  | { kind: 'error'; error: PreviewError }
+  | { kind: 'ready'; review: TelemetryReview }
 
 type ReviewBundleState = 'idle' | 'downloading' | 'ready' | 'error'
 
@@ -243,6 +257,7 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
   const [l3, setL3] = useState<L3View>({ kind: 'loading' })
   const [assembly, setAssembly] = useState<AssemblyView>({ kind: 'loading' })
   const [management, setManagement] = useState<ManagementView>({ kind: 'loading' })
+  const [telemetry, setTelemetry] = useState<TelemetryView>({ kind: 'loading' })
   const [error, setError] = useState<PreviewError | null>(null)
   const [bundleState, setBundleState] = useState<ReviewBundleState>('idle')
   const [bundleError, setBundleError] = useState<PreviewError | null>(null)
@@ -273,6 +288,7 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
     setL3({ kind: 'loading' })
     setAssembly({ kind: 'loading' })
     setManagement({ kind: 'loading' })
+    setTelemetry({ kind: 'loading' })
     setError(null)
     setBundleState('idle')
     setBundleError(null)
@@ -307,6 +323,7 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
     setL3({ kind: 'loading' })
     setAssembly({ kind: 'loading' })
     setManagement({ kind: 'loading' })
+    setTelemetry({ kind: 'loading' })
     setError(null)
     setBundleState('idle')
     setBundleError(null)
@@ -347,8 +364,13 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
         ? { kind: 'loading' }
         : { kind: 'na', reason: 'platform-not-supported' },
     )
+    setTelemetry(
+      managementSupported
+        ? { kind: 'loading' }
+        : { kind: 'na', reason: 'platform-not-supported' },
+    )
     void (async () => {
-      const [l2Result, l3Result, assemblyResult, managementResult] = await Promise.allSettled([
+      const [l2Result, l3Result, assemblyResult, managementResult, telemetryResult] = await Promise.allSettled([
         loadL2(binding, controller.signal),
         assignment.isCore
           ? loadL3(binding, controller.signal)
@@ -363,6 +385,12 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
             controller.signal,
           )
           : Promise.resolve<ManagementReview | null>(null),
+        managementSupported
+          ? fetchTelemetryReview(
+            binding.eventId, binding.revision.id, binding.assignment.assignmentId,
+            controller.signal,
+          )
+          : Promise.resolve<TelemetryReview | null>(null),
       ])
       if (controller.signal.aborted || sequence !== requestSequence.current) return
       const l2View = l2Result.status === 'fulfilled' ? l2Result.value : null
@@ -406,6 +434,20 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
           error: parseManagementError(managementResult.reason),
         })
       }
+      if (!managementSupported) {
+        setTelemetry({ kind: 'na', reason: 'platform-not-supported' })
+      } else if (telemetryResult.status === 'fulfilled' && telemetryResult.value) {
+        const review = telemetryResult.value
+        const problems = validateTelemetryReview(review, binding)
+        setTelemetry(problems.length
+          ? { kind: 'invalid', problems }
+          : { kind: 'ready', review })
+      } else if (telemetryResult.status === 'rejected' && !isAbort(telemetryResult.reason)) {
+        setTelemetry({
+          kind: 'error',
+          error: parseTelemetryError(telemetryResult.reason),
+        })
+      }
     })().catch((failure: unknown) => {
       if (controller.signal.aborted || isAbort(failure) || sequence !== requestSequence.current) return
       const error = parsePreviewError(failure)
@@ -420,8 +462,8 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
   const loading = stage.startsWith('loading') ||
     (hasSelection && (l2.kind === 'loading' || l3.kind === 'loading'))
   const bundleLoading = loading ||
-    (hasSelection && (assembly.kind === 'loading' || management.kind === 'loading'))
-  const bundlePreviewBroken = [l2, l3, assembly, management].some(
+    (hasSelection && (assembly.kind === 'loading' || management.kind === 'loading' || telemetry.kind === 'loading'))
+  const bundlePreviewBroken = [l2, l3, assembly, management, telemetry].some(
     (view) => view.kind === 'invalid' || view.kind === 'error',
   )
   const bundleAvailable = canDownloadReviewBundle(selectedAssignment, {
@@ -456,6 +498,7 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
     setL3({ kind: 'loading' })
     setAssembly({ kind: 'loading' })
     setManagement({ kind: 'loading' })
+    setTelemetry({ kind: 'loading' })
     setError(null)
     setBundleState('idle')
     setBundleError(null)
@@ -644,6 +687,8 @@ export function CiscoPreviewWorkspace({ event, navigate }: { event: EventRecord;
     </div>}
 
     {revision && selectedAssignment && <ManagementPanel view={management} />}
+
+    {revision && selectedAssignment && <TelemetryPanel view={telemetry} />}
 
     {revision && selectedAssignment && <AssemblyPanel view={assembly} />}
 
@@ -1032,6 +1077,152 @@ function ManagementPanel({ view }: { view: ManagementView }) {
     </div>
     <p className="cisco-scope-note">{t('ciscoManagementScopeNote')}</p>
     <ManagementFacts review={view.review} />
+  </section>
+}
+
+function TelemetryFacts({ review }: { review: TelemetryReview }) {
+  const { t } = useMessages()
+  const intent = review.intent
+  const snmpCred = intent.snmp.credential_reference
+  const ntpCred = intent.ntp.credential_reference
+  const credentialSummary = (cred: typeof snmpCred) => <>
+    {cred.present ? t('ciscoManagementCredentialPresent') : t('ciscoManagementCredentialMissing')}
+    {cred.present && <>
+      {' · '}
+      {cred.event_scoped ? t('ciscoManagementCredentialEventScoped') : t('ciscoManagementCredentialCrossEvent')}
+    </>}
+    <span className="muted"> · {t('ciscoManagementSecretNotAvailable')}</span>
+  </>
+  return <>
+    <dl className="cisco-metadata">
+      <div><dt>{t('ciscoTelemetrySnmp')}</dt><dd>
+        <Badge tone={intent.snmp.planned ? 'warning' : 'neutral'}>
+          {intent.snmp.planned ? 'BLOCKED' : t('ciscoStatusNotApplicable')}
+        </Badge>
+        <span className="muted"> · {t('ciscoTelemetrySnmpPolicy')}</span>
+        {intent.snmp.planned && <>
+          {' · '}
+          {intent.snmp.group_name ?? t('ciscoNotAvailable')}
+          {' / '}
+          {intent.snmp.username ?? t('ciscoNotAvailable')}
+          {' · '}
+          {intent.snmp.auth_protocol ?? t('ciscoNotAvailable')}
+          {' / '}
+          {intent.snmp.priv_protocol ?? t('ciscoNotAvailable')}
+          {intent.snmp.trap_hosts.length > 0 && <> · {intent.snmp.trap_hosts.join(', ')}</>}
+          {intent.snmp.engine_id_precondition_required &&
+            <span className="muted"> · {t('ciscoTelemetrySnmpEngineId')}</span>}
+        </>}
+      </dd></div>
+      <div><dt>{t('ciscoTelemetrySyslog')}</dt><dd>
+        {intent.syslog.planned
+          ? <>
+            {intent.syslog.servers.join(', ')}
+            <span className="muted"> · {intent.syslog.severity}</span>
+            {intent.syslog.source_interface &&
+              <span className="muted"> · {intent.syslog.source_interface}</span>}
+          </>
+          : t('ciscoNotAvailable')}
+      </dd></div>
+      <div><dt>{t('ciscoTelemetryNtp')}</dt><dd>
+        {intent.ntp.planned
+          ? <>
+            {intent.ntp.servers.join(', ')}
+            {intent.ntp.source_interface &&
+              <span className="muted"> · {intent.ntp.source_interface}</span>}
+            {intent.ntp.authentication_required &&
+              <span className="muted"> · auth</span>}
+          </>
+          : t('ciscoNotAvailable')}
+      </dd></div>
+      <div><dt>{t('ciscoTelemetryCredential')}</dt><dd>
+        {t('ciscoTelemetrySnmp')}: {credentialSummary(snmpCred)}
+        {intent.ntp.authentication_required && <>
+          {' · '}{t('ciscoTelemetryNtp')}: {credentialSummary(ntpCred)}
+        </>}
+      </dd></div>
+      <div><dt>{t('ciscoTelemetryEvidence')}</dt><dd>{t(
+        intent.evidence_status === 'REVIEWED'
+          ? 'ciscoTelemetryEvidenceReviewed'
+          : intent.evidence_status === 'PARTIAL'
+            ? 'ciscoTelemetryEvidencePartial'
+            : 'ciscoTelemetryEvidencePending',
+      )} · <code>{intent.evidence_registry_id}</code></dd></div>
+      <div><dt>{t('ciscoTelemetryDhcpBoundary')}</dt><dd>
+        <Badge tone="danger">{intent.dhcp_relay_boundary.license_status}</Badge>
+        <span className="muted">
+          {' · '}{t('ciscoTelemetryDhcpUnresolved')}
+          {' · '}{intent.dhcp_relay_boundary.planned_relay_count}
+        </span>
+      </dd></div>
+    </dl>
+    {!intent.planned && <p className="cisco-na" role="status">{t('ciscoTelemetryStatusUnplanned')}</p>}
+    <h3>{t('ciscoTelemetryCandidates')}</h3>
+    {review.report.candidates.length === 0
+      ? <p className="empty">{t('ciscoTelemetryNoCandidates')}</p>
+      : <>
+        <p className="cisco-table-hint muted">{t('ciscoTelemetryNoCli')}</p>
+        <div className="table-region">
+          <Table label={t('ciscoTelemetryCandidates')}>
+            <thead><tr>
+              <th scope="col">{t('ciscoManagementTopic')}</th>
+              <th scope="col">{t('ciscoTarget')}</th>
+              <th scope="col">{t('ciscoCandidateStatus')}</th>
+              <th scope="col">{t('ciscoIndependentVerdict')}</th>
+              <th scope="col">{t('ciscoManagementEvidenceReview')}</th>
+              <th scope="col">{t('ciscoManagementSecretBearing')}</th>
+              <th scope="col">{t('ciscoBlockingReasons')}</th>
+            </tr></thead>
+            <tbody>{review.report.candidates.map((candidate) => <tr key={candidate.candidate_id}>
+              <th scope="row"><code>{candidate.topic}</code></th>
+              <td><code>{candidate.target_name}</code></td>
+              <td>{candidate.status}</td>
+              <td>{candidate.independent_verdict}</td>
+              <td>{candidate.evidence_review_state}</td>
+              <td>{candidate.secret_bearing ? t('ciscoValueYes') : t('ciscoValueNo')}</td>
+              <td>{candidate.reason_codes.length
+                ? candidate.reason_codes.map((reason) => <code className="cisco-reason" key={reason}>{reason}</code>)
+                : <span className="muted">{t('ciscoNotAvailable')}</span>}</td>
+            </tr>)}</tbody>
+          </Table>
+        </div>
+      </>}
+    {intent.reason_codes.length > 0 && <>
+      <h3>{t('ciscoManagementBlockers')}</h3>
+      <ul className="cisco-assembly-list">{intent.reason_codes.map((reason) => <li key={reason}><code>{reason}</code></li>)}</ul>
+    </>}
+  </>
+}
+
+function TelemetryPanel({ view }: { view: TelemetryView }) {
+  const { t } = useMessages()
+  if (view.kind === 'loading') return <Loading>{t('ciscoLoadingReview')}</Loading>
+  if (view.kind === 'na') return <section className="panel cisco-management cisco-telemetry" aria-label={t('ciscoTelemetryTitle')}>
+    <div className="section-head">
+      <h2>{t('ciscoTelemetryTitle')}</h2>
+      <Badge tone="neutral">{t('ciscoStatusNotApplicable')}</Badge>
+    </div>
+    <p className="cisco-na" role="status">{t('ciscoTelemetryNotApplicable')}</p>
+  </section>
+  if (view.kind === 'error') return <section className="panel cisco-management cisco-telemetry cisco-error" aria-label={t('ciscoTelemetryTitle')} role="alert">
+    <h2>{t('ciscoTelemetryTitle')}</h2>
+    <p>{t(previewErrorKey(view.error))}</p>
+    {view.error.reasonCode && <p><span className="muted">{t('ciscoReasonCode')}</span> <code>{view.error.reasonCode}</code></p>}
+    {view.error.failures.map((failure) => <p key={failure}><code>{failure}</code></p>)}
+  </section>
+  if (view.kind === 'invalid') return <section className="panel cisco-management cisco-telemetry cisco-error" aria-label={t('ciscoTelemetryTitle')} role="region">
+    <h2>{t('ciscoTelemetryTitle')}</h2>
+    <h3>{t('ciscoDataInconsistent')}</h3>
+    <p>{t('ciscoDataInconsistentHelp')}</p>
+    <ProblemList problems={view.problems} keys={TELEMETRY_PROBLEM_KEYS} />
+  </section>
+  return <section className="panel cisco-management cisco-telemetry" aria-label={t('ciscoTelemetryTitle')}>
+    <div className="section-head">
+      <h2>{t('ciscoTelemetryTitle')}</h2>
+      <Badge tone={managementTone(view.review.intent.status)}>{view.review.intent.status}</Badge>
+    </div>
+    <p className="cisco-scope-note">{t('ciscoTelemetryScopeNote')}</p>
+    <TelemetryFacts review={view.review} />
   </section>
 }
 

@@ -197,11 +197,10 @@ def test_capability_gap_matrix_drives_not_implemented_chapters() -> None:
     assert SECTION_CAPABILITY_MATRIX["management-auth-ssh"] == (
         "CIS-03/CIS-04B", True,
     )
-    assert SECTION_CAPABILITY_MATRIX["snmp-syslog-ntp"] == ("CIS-03", False)
+    assert SECTION_CAPABILITY_MATRIX["snmp-syslog-ntp"] == ("CIS-03/CIS-04C", True)
     assert all(
         implemented
-        for section_id, (_, implemented) in SECTION_CAPABILITY_MATRIX.items()
-        if section_id != "snmp-syslog-ntp"
+        for _cis_ref, implemented in SECTION_CAPABILITY_MATRIX.values()
     )
 
 

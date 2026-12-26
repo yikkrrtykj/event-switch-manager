@@ -269,14 +269,21 @@ describe('configuration assembly contract', () => {
         section.applicability = 'NOT_APPLICABLE'
         section.status = 'NOT_APPLICABLE'
       }
+      if (section.section_id === 'snmp-syslog-ntp') {
+        section.required = false
+        section.applicability = 'NOT_APPLICABLE'
+        section.status = 'NOT_APPLICABLE'
+        section.reason_codes = []
+      }
     }
     value.completeness = {
       ...value.completeness,
       required_sections: 3,
       blocked_sections: 3,
-      not_applicable_sections: 8,
+      not_applicable_sections: 9,
+      not_implemented_sections: 0,
       missing_sections: ['vlan-definitions', 'stp-vtp', 'management-auth-ssh'],
-      missing_features: ['vlan-definitions', 'stp-vtp', 'management-auth-ssh', 'snmp-syslog-ntp'],
+      missing_features: ['vlan-definitions', 'stp-vtp', 'management-auth-ssh'],
       blockers: ['vlan-definitions:BLOCKED', 'stp-vtp:BLOCKED', 'management-auth-ssh:BLOCKED'],
     }
     value.assembly_fingerprint = assemblyContentFingerprint(value)
@@ -302,6 +309,130 @@ describe('configuration assembly contract', () => {
     physical.blocked_count = 1
     withCandidate.assembly_fingerprint = assemblyContentFingerprint(withCandidate)
     expect(validateAssembly(withCandidate, zeroPortBinding)).toContain('assembly-section-status')
+  })
+
+  it('tracks snmp-syslog-ntp across unplanned C9300, planned C9300 and unsupported C2960X', () => {
+    const unplannedBinding: PreviewBinding = {
+      ...binding,
+      revision: {
+        ...binding.revision,
+        plan: {
+          schema_version: 1,
+          event_id: binding.eventId,
+          management_vlan: 10,
+          assignments: [{ id: binding.assignment.assignmentId }],
+          physical_interfaces: [{ assignment_id: binding.assignment.assignmentId }],
+          logical_interfaces: [],
+          port_channels: [],
+        },
+      } as Revision,
+    }
+    const unplanned = fixture()
+    const unplannedSection = unplanned.sections.find((item) => item.section_id === 'snmp-syslog-ntp')!
+    unplannedSection.required = false
+    unplannedSection.applicability = 'NOT_APPLICABLE'
+    unplannedSection.status = 'NOT_APPLICABLE'
+    unplannedSection.reason_codes = []
+    unplanned.completeness = {
+      ...unplanned.completeness,
+      not_applicable_sections: 7,
+      not_implemented_sections: 0,
+      missing_features: [
+        'vlan-definitions', 'stp-vtp', 'physical-interfaces',
+        'access-trunk-vlans', 'management-auth-ssh',
+      ],
+    }
+    unplanned.assembly_fingerprint = assemblyContentFingerprint(unplanned)
+    expect(validateAssembly(unplanned, unplannedBinding)).toEqual([])
+
+    const plannedBinding: PreviewBinding = {
+      ...binding,
+      revision: {
+        ...binding.revision,
+        plan: {
+          schema_version: 1,
+          event_id: binding.eventId,
+          management_vlan: 10,
+          assignments: [{
+            id: binding.assignment.assignmentId,
+            telemetry: { syslog: { servers: ['192.168.10.20'] } },
+          }],
+          physical_interfaces: [{ assignment_id: binding.assignment.assignmentId }],
+          logical_interfaces: [],
+          port_channels: [],
+        },
+      } as Revision,
+    }
+    const planned = fixture()
+    const plannedSection = planned.sections.find((item) => item.section_id === 'snmp-syslog-ntp')!
+    plannedSection.required = true
+    plannedSection.applicability = 'APPLICABLE'
+    plannedSection.status = 'BLOCKED'
+    plannedSection.missing_count = 1
+    plannedSection.reason_codes = ['telemetry-evidence-pending']
+    planned.completeness = {
+      ...planned.completeness,
+      required_sections: 6,
+      blocked_sections: 6,
+      not_implemented_sections: 0,
+      missing_sections: [
+        'vlan-definitions', 'stp-vtp', 'physical-interfaces',
+        'access-trunk-vlans', 'management-auth-ssh', 'snmp-syslog-ntp',
+      ],
+      blockers: [
+        'vlan-definitions:BLOCKED', 'stp-vtp:BLOCKED',
+        'physical-interfaces:BLOCKED', 'access-trunk-vlans:BLOCKED',
+        'management-auth-ssh:BLOCKED', 'snmp-syslog-ntp:BLOCKED',
+      ],
+    }
+    planned.assembly_fingerprint = assemblyContentFingerprint(planned)
+    expect(validateAssembly(planned, plannedBinding)).toEqual([])
+
+    const downgradedNa = structuredClone(planned)
+    const downgradedNaSection = downgradedNa.sections.find((item) => item.section_id === 'snmp-syslog-ntp')!
+    downgradedNaSection.required = false
+    downgradedNaSection.applicability = 'NOT_APPLICABLE'
+    downgradedNaSection.status = 'NOT_APPLICABLE'
+    downgradedNa.assembly_fingerprint = assemblyContentFingerprint(downgradedNa)
+    expect(validateAssembly(downgradedNa, plannedBinding)).toContain('assembly-required-section')
+
+    const downgradedNi = structuredClone(planned)
+    const downgradedNiSection = downgradedNi.sections.find((item) => item.section_id === 'snmp-syslog-ntp')!
+    downgradedNiSection.required = false
+    downgradedNiSection.applicability = 'NOT_IMPLEMENTED'
+    downgradedNiSection.status = 'NOT_IMPLEMENTED'
+    downgradedNi.assembly_fingerprint = assemblyContentFingerprint(downgradedNi)
+    expect(validateAssembly(downgradedNi, plannedBinding)).toContain('assembly-section-status')
+
+    const unsupportedBinding: PreviewBinding = {
+      ...binding,
+      assignment: {
+        ...binding.assignment,
+        family: 'catalyst-2960x',
+        pid: 'WS-C2960X-24TS-L',
+        image: '15.2(7)E',
+        license: 'LAN Base',
+      },
+      revision: {
+        ...binding.revision,
+        plan: {
+          schema_version: 1,
+          event_id: binding.eventId,
+          management_vlan: 10,
+          assignments: [{ id: binding.assignment.assignmentId }],
+          physical_interfaces: [{ assignment_id: binding.assignment.assignmentId }],
+          logical_interfaces: [],
+          port_channels: [],
+        },
+      } as Revision,
+    }
+    const unsupported = fixture()
+    unsupported.identity.family = 'catalyst-2960x'
+    unsupported.identity.exact_pid = 'WS-C2960X-24TS-L'
+    unsupported.identity.software_image = '15.2(7)E'
+    unsupported.identity.software_license = 'LAN Base'
+    unsupported.assembly_fingerprint = assemblyContentFingerprint(unsupported)
+    expect(validateAssembly(unsupported, unsupportedBinding)).toEqual([])
   })
 
   it('parses structured API errors via parsePreviewError', () => {

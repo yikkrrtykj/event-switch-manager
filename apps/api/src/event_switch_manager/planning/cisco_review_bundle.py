@@ -74,6 +74,22 @@ from .management_cli_candidates import (
     _report_fingerprint as _management_report_fingerprint,
 )
 from .plan import PlanRevision
+from .telemetry_cli_candidates import (
+    TelemetryCandidate,
+    TelemetryCandidateDocument,
+    TelemetryCandidateValidation,
+    TelemetryValidationReport,
+)
+from .telemetry_cli_candidates import (
+    _candidate_fingerprint as _telemetry_candidate_fingerprint,
+)
+from .telemetry_cli_candidates import (
+    _document_fingerprint as _telemetry_document_fingerprint,
+)
+from .telemetry_cli_candidates import (
+    _report_fingerprint as _telemetry_report_fingerprint,
+)
+from .telemetry_intent import DhcpRelayBoundarySummary, TelemetryIntent
 from .types import Record
 
 REVIEW_BUNDLE_CONTRACT_ID: Literal[
@@ -128,7 +144,7 @@ class ReviewBundleIdentity(Record):
 
 class ReviewBundleCandidate(Record):
     candidate_id: str
-    source_layer: Literal["l2", "l3", "management"]
+    source_layer: Literal["l2", "l3", "management", "telemetry"]
     category: str
     target_kind: str
     target_name: str
@@ -145,7 +161,7 @@ class ReviewBundleCandidate(Record):
 
 
 class ReviewBundleSubsystem(Record):
-    layer: Literal["l2", "l3", "management"]
+    layer: Literal["l2", "l3", "management", "telemetry"]
     contract_id: str
     registry_id: str
     registry_fingerprint: str
@@ -199,6 +215,9 @@ class ReviewBundleSourceFingerprints(Record):
     management_render: str
     management_validation: str
     assembly: str
+    telemetry_intent: str | None = None
+    telemetry_render: str | None = None
+    telemetry_validation: str | None = None
 
 
 class ReviewBundleSafety(Record):
@@ -228,6 +247,8 @@ class ReviewBundleContent(Record):
     l2: ReviewBundleSubsystem
     l3: ReviewBundleSubsystem
     management: ReviewBundleSubsystem
+    telemetry: ReviewBundleSubsystem | None = None
+    dhcp_relay_boundary: DhcpRelayBoundarySummary | None = None
     assembly: ReviewBundleAssembly
     source_fingerprints: ReviewBundleSourceFingerprints
     safety: ReviewBundleSafety = ReviewBundleSafety()
@@ -375,6 +396,35 @@ def _verify_management_current_content(
         ):
             raise ReviewBundleError(
                 "review-bundle-management-candidate-fingerprint-mismatch",
+            )
+
+
+def _verify_telemetry_current_content(
+    document: TelemetryCandidateDocument,
+    report: TelemetryValidationReport,
+) -> None:
+    """Recompute current Telemetry document/candidate/report hashes."""
+    actual_document = _telemetry_document_fingerprint(document)
+    if document.render_fingerprint != actual_document:
+        raise ReviewBundleError(
+            "review-bundle-telemetry-document-fingerprint-mismatch",
+        )
+    if report.report_fingerprint != _telemetry_report_fingerprint(report):
+        raise ReviewBundleError(
+            "review-bundle-telemetry-report-fingerprint-mismatch",
+        )
+    docs = [item.candidate_id for item in document.candidates]
+    reports = [item.candidate_id for item in report.candidates]
+    if len(docs) != len(set(docs)) or len(reports) != len(set(reports)):
+        raise ReviewBundleError("review-bundle-telemetry-candidate-id-duplicate")
+    if set(docs) != set(reports):
+        raise ReviewBundleError("review-bundle-telemetry-candidate-set-mismatch")
+    for candidate in document.candidates:
+        if candidate.candidate_fingerprint != (
+            _telemetry_candidate_fingerprint(candidate)
+        ):
+            raise ReviewBundleError(
+                "review-bundle-telemetry-candidate-fingerprint-mismatch",
             )
 
 
@@ -572,9 +622,66 @@ def _management_candidates(
     return tuple(result)
 
 
+def _telemetry_candidate_reasons(
+    candidate: TelemetryCandidate,
+    report: TelemetryCandidateValidation,
+) -> tuple[str, ...]:
+    return _reasons(candidate.blocking_reasons, report.reason_codes)
+
+
+def _telemetry_candidates(
+    document: TelemetryCandidateDocument,
+    report: TelemetryValidationReport,
+) -> tuple[ReviewBundleCandidate, ...]:
+    reports = {item.candidate_id: item for item in report.candidates}
+    docs = {item.candidate_id: item for item in document.candidates}
+    if len(reports) != len(report.candidates) or set(reports) != set(docs):
+        raise ReviewBundleError("review-bundle-telemetry-candidate-set-mismatch")
+    if report.report_fingerprint != _telemetry_report_fingerprint(report):
+        raise ReviewBundleError(
+            "review-bundle-telemetry-report-fingerprint-mismatch",
+        )
+    result: list[ReviewBundleCandidate] = []
+    for candidate_id, candidate in docs.items():
+        validation = reports[candidate_id]
+        passed = validation.independent_verdict == "pass"
+        text = candidate.candidate_text
+        if candidate.secret_bearing and text is not None:
+            raise ReviewBundleError("review-bundle-telemetry-secret-text-present")
+        if passed:
+            if candidate.status != "candidate" or not text:
+                raise ReviewBundleError(
+                    "review-bundle-telemetry-pass-text-binding-mismatch",
+                )
+        elif text is not None:
+            raise ReviewBundleError(
+                "review-bundle-telemetry-blocked-text-present",
+            )
+        result.append(ReviewBundleCandidate(
+            candidate_id=candidate.candidate_id,
+            source_layer="telemetry",
+            category=candidate.topic,
+            target_kind="telemetry-topic",
+            target_name=candidate.target_name,
+            status=candidate.status,
+            independent_verdict=validation.independent_verdict,
+            command_text=text if passed else None,
+            command_text_included=bool(passed and text),
+            blocking_reasons=_telemetry_candidate_reasons(
+                candidate, validation,
+            ),
+            candidate_fingerprint=candidate.candidate_fingerprint,
+            evidence_ids=(candidate.evidence_id,) if candidate.evidence_id else (),
+            risk_class=None,
+            requires_field_verification=candidate.requires_field_verification,
+            secret_bearing=candidate.secret_bearing,
+        ))
+    return tuple(result)
+
+
 def _subsystem(
     *,
-    layer: Literal["l2", "l3", "management"],
+    layer: Literal["l2", "l3", "management", "telemetry"],
     contract_id: str,
     registry_id: str,
     registry_fingerprint: str,
@@ -621,6 +728,9 @@ def build_cisco_review_bundle(
     management_report: ManagementValidationReport,
     assembly: ConfigurationAssembly,
     generated_at: str | None = None,
+    telemetry_intent: TelemetryIntent | None = None,
+    telemetry_document: TelemetryCandidateDocument | None = None,
+    telemetry_report: TelemetryValidationReport | None = None,
 ) -> CiscoReviewBundle:
     """Build a deterministic-content review bundle from trusted server objects."""
     identity = ReviewBundleIdentity(
@@ -709,6 +819,73 @@ def build_cisco_review_bundle(
         != l3_document.source.command_evidence_registry_id
     ):
         raise ReviewBundleError("review-bundle-assembly-binding-mismatch")
+
+    telemetry_args = (telemetry_intent, telemetry_document, telemetry_report)
+    if any(item is not None for item in telemetry_args) and not all(
+        item is not None for item in telemetry_args
+    ):
+        raise ReviewBundleError("review-bundle-telemetry-incomplete")
+
+    telemetry_subsystem: ReviewBundleSubsystem | None = None
+    dhcp_boundary: DhcpRelayBoundarySummary | None = None
+    telemetry_intent_fp: str | None = None
+    telemetry_render_fp: str | None = None
+    telemetry_validation_fp: str | None = None
+    if (
+        telemetry_intent is not None
+        and telemetry_document is not None
+        and telemetry_report is not None
+    ):
+        if (
+            telemetry_intent.assignment_id != assignment_id
+            or telemetry_document.assignment_id != assignment_id
+            or telemetry_report.assignment_id != assignment_id
+            or telemetry_intent.revision_id != revision.id
+            or telemetry_document.source.revision_uuid != revision.id
+            or telemetry_report.source.revision_uuid != revision.id
+            or telemetry_intent.revision_hash != revision.content_hash
+            or telemetry_document.source.revision_hash != revision.content_hash
+            or telemetry_report.source.revision_hash != revision.content_hash
+        ):
+            raise ReviewBundleError("review-bundle-telemetry-binding-mismatch")
+        if (
+            telemetry_document.source.evidence_registry_id
+            != telemetry_report.source.evidence_registry_id
+            or telemetry_document.source.evidence_registry_fingerprint
+            != telemetry_report.source.evidence_registry_fingerprint
+            or telemetry_intent.evidence_registry_id
+            != telemetry_document.source.evidence_registry_id
+            or telemetry_intent.evidence_registry_fingerprint
+            != telemetry_document.source.evidence_registry_fingerprint
+        ):
+            raise ReviewBundleError("review-bundle-telemetry-registry-mismatch")
+        if not all(telemetry_report.integrity.values()):
+            raise ReviewBundleError("review-bundle-telemetry-integrity-failure")
+        _verify_telemetry_current_content(telemetry_document, telemetry_report)
+        telemetry_candidates = _telemetry_candidates(
+            telemetry_document, telemetry_report,
+        )
+        telemetry_subsystem = _subsystem(
+            layer="telemetry",
+            contract_id=telemetry_document.contract_id,
+            registry_id=telemetry_document.source.evidence_registry_id,
+            registry_fingerprint=(
+                telemetry_document.source.evidence_registry_fingerprint
+            ),
+            intent_fingerprint=(
+                telemetry_document.source.telemetry_intent_fingerprint
+            ),
+            document_fingerprint=telemetry_document.render_fingerprint,
+            validation_fingerprint=telemetry_report.report_fingerprint,
+            overall_status=telemetry_report.overall_status,
+            summary=_summary_dict(telemetry_report.summary),
+            candidates=telemetry_candidates,
+            production_authorization="PENDING",
+        )
+        dhcp_boundary = telemetry_intent.dhcp_relay_boundary
+        telemetry_intent_fp = telemetry_document.source.telemetry_intent_fingerprint
+        telemetry_render_fp = telemetry_document.render_fingerprint
+        telemetry_validation_fp = telemetry_report.report_fingerprint
 
     # Recompute current object content before emitting any command text.  A
     # stale candidate/document/report fingerprint must never survive a text
@@ -807,12 +984,17 @@ def build_cisco_review_bundle(
         management_render=management_document.render_fingerprint,
         management_validation=management_report.report_fingerprint,
         assembly=assembly.assembly_fingerprint,
+        telemetry_intent=telemetry_intent_fp,
+        telemetry_render=telemetry_render_fp,
+        telemetry_validation=telemetry_validation_fp,
     )
     content = ReviewBundleContent(
         identity=identity,
         l2=l2,
         l3=l3,
         management=management,
+        telemetry=telemetry_subsystem,
+        dhcp_relay_boundary=dhcp_boundary,
         assembly=assembly_view,
         source_fingerprints=source_fingerprints,
     )
