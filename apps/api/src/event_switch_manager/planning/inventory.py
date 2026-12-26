@@ -41,6 +41,54 @@ class SoftwareProfile(Record):
     capabilities: tuple[CapabilityObservation, ...] = ()
 
 
+TelemetryName = Annotated[
+    str,
+    StringConstraints(
+        min_length=1, max_length=64,
+        pattern=r"^[A-Za-z0-9._-]+$", strip_whitespace=False,
+    ),
+]
+SnmpV3AuthProtocol = Literal["sha256", "sha"]
+SnmpV3PrivProtocol = Literal["aes128", "aes256"]
+SyslogSeverity = Literal[
+    "emergencies", "alerts", "critical", "errors",
+    "warnings", "notifications", "informational", "debugging",
+]
+
+
+class SnmpV3Intent(Record):
+    enabled: bool = False
+    group_name: TelemetryName | None = None
+    username: TelemetryName | None = None
+    security_level: Literal["priv"] = "priv"
+    auth_protocol: SnmpV3AuthProtocol = "sha256"
+    priv_protocol: SnmpV3PrivProtocol = "aes128"
+    credential_reference: CredentialReferenceId | None = None
+    trap_hosts: tuple[IPv4Address, ...] = ()
+    location: LocationText | None = None
+    contact: LocationText | None = None
+
+
+class SyslogIntent(Record):
+    servers: tuple[IPv4Address, ...] = ()
+    severity: SyslogSeverity = "informational"
+    source_management_svi: bool = True
+    timestamps_datetime_msec: bool = True
+
+
+class NtpIntent(Record):
+    servers: tuple[IPv4Address, ...] = ()
+    source_management_svi: bool = True
+    authentication_required: bool = False
+    credential_reference: CredentialReferenceId | None = None
+
+
+class DeviceTelemetryProfile(Record):
+    snmp: SnmpV3Intent | None = None
+    syslog: SyslogIntent | None = None
+    ntp: NtpIntent | None = None
+
+
 class EventDeviceAssignment(Record):
     id: UUID
     hostname: Hostname
@@ -53,6 +101,7 @@ class EventDeviceAssignment(Record):
     credential_reference: CredentialReferenceId | None = None
     location: LocationText | None = None
     routing_enabled: bool | None = None
+    telemetry: DeviceTelemetryProfile | None = None
 
 
 class StackMember(Record):

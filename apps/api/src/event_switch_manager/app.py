@@ -18,6 +18,7 @@ from .management_api import router as management_router
 from .plan_api import router as plan_router
 from .security import LocalWebGuard
 from .settings import Settings
+from .telemetry_api import router as telemetry_router
 
 _L2_COMPONENT_PREFIX = "event_switch_manager__planning__layer2_"
 _L3_COMPONENT_PREFIX = "event_switch_manager__planning__layer3_"
@@ -194,6 +195,7 @@ def create_app(settings: Settings, *, run_migrations: bool = True) -> FastAPI:
     app.include_router(layer3_cli_router)
     app.include_router(assembly_router)
     app.include_router(management_router)
+    app.include_router(telemetry_router)
     _install_openapi_component_compatibility(app)
 
     web_dist = settings.web_dist.resolve()

@@ -734,12 +734,16 @@ def test_read_only_api_routes_are_sync_functions() -> None:
         layer3_api,
         layer3_cli_api,
         management_api,
+        telemetry_api,
     )
 
     for handler in (
         management_api.read_management_intent,
         management_api.read_management_cli_candidates,
         management_api.read_management_cli_validation,
+        telemetry_api.read_telemetry_intent,
+        telemetry_api.read_telemetry_cli_candidates,
+        telemetry_api.read_telemetry_cli_validation,
         l2_validation_api.read_l2_cli_validation,
         layer3_api.read_layer3_intent,
         layer3_cli_api.read_l3_cli_candidates,

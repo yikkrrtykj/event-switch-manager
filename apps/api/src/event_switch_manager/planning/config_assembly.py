@@ -84,6 +84,15 @@ from .management_intent import (
     build_management_intent,
 )
 from .plan import EventPlan, PlanRevision
+from .telemetry_command_evidence import (
+    TELEMETRY_EVIDENCE_DRAFT_REGISTRY,
+    TelemetryEvidenceRegistry,
+)
+from .telemetry_intent import (
+    TelemetryInputError,
+    TelemetryIntent,
+    build_telemetry_intent,
+)
 from .types import Record
 
 ASSEMBLY_SCHEMA_VERSION: Literal[1] = 1
@@ -145,7 +154,7 @@ SECTION_CAPABILITY_MATRIX: Mapping[str, tuple[str, bool]] = {
     "routes": ("CIS-03", True),
     "dhcp": ("CIS-01/CIS-03", True),
     "management-auth-ssh": ("CIS-03/CIS-04B", True),
-    "snmp-syslog-ntp": ("CIS-03", False),
+    "snmp-syslog-ntp": ("CIS-03/CIS-04C", True),
 }
 
 L2_PREVIEW_CATEGORIES: Mapping[str, tuple[str, ...]] = {
@@ -755,6 +764,8 @@ def _build_sections(
     l3_report: L3ValidationReport,
     management: ManagementIntent,
     management_registry: ManagementEvidenceRegistry,
+    telemetry: TelemetryIntent,
+    telemetry_registry: TelemetryEvidenceRegistry,
     assignment_id: UUID,
     l3_applicable: bool,
 ) -> tuple[AssemblySection, ...]:
@@ -901,6 +912,84 @@ def _build_sections(
             detail=management.evidence_registry_fingerprint,
         ),
     )
+    telemetry_evidence = tuple(
+        row for row in telemetry_registry.rows
+        if telemetry.identity.family == row.family.value
+        and telemetry.identity.exact_pid is not None
+        and telemetry.identity.exact_pid.upper() in {
+            pid.upper() for pid in row.pids
+        }
+        and telemetry.identity.software_image is not None
+        and telemetry.identity.software_image.casefold() in {
+            release.casefold() for release in row.releases
+        }
+        and telemetry.identity.software_license is not None
+        and telemetry.identity.software_license.casefold() in {
+            license_name.casefold() for license_name in row.licenses
+        }
+    )
+    if not telemetry.supported_platform:
+        telemetry_update: dict[str, object] = {
+            "required": False,
+            "applicability": AssemblyApplicability.NOT_IMPLEMENTED,
+            "status": AssemblySectionStatus.NOT_IMPLEMENTED,
+            "missing_count": 0,
+            "reason_codes": (
+                "section-not-implemented",
+                "telemetry-platform-not-implemented",
+            ),
+            "evidence_references": (),
+        }
+    elif not telemetry.planned:
+        telemetry_update = {
+            "required": False,
+            "applicability": AssemblyApplicability.NOT_APPLICABLE,
+            "status": AssemblySectionStatus.NOT_APPLICABLE,
+            "missing_count": 0,
+            "reason_codes": (),
+            "evidence_references": (
+                SectionEvidenceReference(
+                    kind="preview",
+                    reference_id="telemetry-intent",
+                    detail=telemetry.intent_fingerprint,
+                ),
+                SectionEvidenceReference(
+                    kind="registry",
+                    reference_id=telemetry.evidence_registry_id,
+                    detail=telemetry.evidence_registry_fingerprint,
+                ),
+            ),
+        }
+    else:
+        telemetry_update = {
+            "required": True,
+            "applicability": AssemblyApplicability.APPLICABLE,
+            "status": AssemblySectionStatus.BLOCKED,
+            "missing_count": 1,
+            "reason_codes": _dedupe((
+                *telemetry.reason_codes,
+                "telemetry-evidence-pending",
+            )),
+            "evidence_references": tuple(
+                SectionEvidenceReference(
+                    kind="syntax",
+                    reference_id=row.evidence_id,
+                    detail=f"{row.topic.value} · {row.review_state.value}",
+                )
+                for row in telemetry_evidence
+            ) + (
+                SectionEvidenceReference(
+                    kind="preview",
+                    reference_id="telemetry-intent",
+                    detail=telemetry.intent_fingerprint,
+                ),
+                SectionEvidenceReference(
+                    kind="registry",
+                    reference_id=telemetry.evidence_registry_id,
+                    detail=telemetry.evidence_registry_fingerprint,
+                ),
+            ),
+        }
     sections = [
         section.model_copy(update={
             "required": True,
@@ -914,7 +1003,10 @@ def _build_sections(
                 "management-console-recovery-not-verified",
             )),
             "evidence_references": management_references,
-        }) if section.section_id == "management-auth-ssh" else section
+        }) if section.section_id == "management-auth-ssh"
+        else section.model_copy(update=telemetry_update)
+        if section.section_id == "snmp-syslog-ntp"
+        else section
         for section in sections
     ]
     return tuple(sections)
@@ -1480,6 +1572,8 @@ def build_config_assembly(
     *,
     management: ManagementIntent | None = None,
     management_registry: ManagementEvidenceRegistry | None = None,
+    telemetry: TelemetryIntent | None = None,
+    telemetry_registry: TelemetryEvidenceRegistry | None = None,
 ) -> ConfigurationAssembly:
     """Assemble one read-only device review from trusted frozen objects."""
     plan = revision.plan
@@ -1534,6 +1628,21 @@ def build_config_assembly(
             )
         except ManagementInputError as exc:
             raise AssemblyInputError(exc.reason_code) from None
+    resolved_telemetry_registry = (
+        telemetry_registry if telemetry_registry is not None
+        else TELEMETRY_EVIDENCE_DRAFT_REGISTRY
+    )
+    if telemetry is not None:
+        resolved_telemetry = telemetry
+    else:
+        try:
+            resolved_telemetry = build_telemetry_intent(
+                revision, l2_intent, assignment_id,
+                registry=resolved_telemetry_registry,
+                l3_device=l3_device,
+            )
+        except TelemetryInputError as exc:
+            raise AssemblyInputError(exc.reason_code) from None
     sections = _build_sections(
         l2_intent=l2_intent,
         l2_preview=l2_preview,
@@ -1545,6 +1654,8 @@ def build_config_assembly(
         l3_report=l3_report,
         management=resolved_management,
         management_registry=resolved_registry,
+        telemetry=resolved_telemetry,
+        telemetry_registry=resolved_telemetry_registry,
         assignment_id=assignment_id,
         l3_applicable=l3_applicable,
     )

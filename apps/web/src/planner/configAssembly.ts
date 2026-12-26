@@ -532,14 +532,37 @@ function hasPlannedPortsForAssignment(binding: PreviewBinding): boolean | null {
   })
 }
 
+type TelemetrySectionState = 'unsupported' | 'unplanned' | 'planned' | null
+
+function telemetryStateForAssignment(binding: PreviewBinding): TelemetrySectionState {
+  const plan = ordinaryRecord(binding.revision?.plan)
+  if (!plan) return null
+  const family = binding.assignment.family
+  if (family !== 'catalyst-9300' && family !== 'catalyst-9200') return 'unsupported'
+  const assignment = ordinaryArray(plan.assignments).find((entry) => {
+    const record = ordinaryRecord(entry)
+    return record?.id === binding.assignment.assignmentId
+  })
+  const telemetry = ordinaryRecord(ordinaryRecord(assignment)?.telemetry)
+  if (!telemetry) return 'unplanned'
+  const snmp = ordinaryRecord(telemetry.snmp)
+  const syslog = ordinaryRecord(telemetry.syslog)
+  const ntp = ordinaryRecord(telemetry.ntp)
+  const snmpPlanned = snmp?.enabled === true
+  const syslogPlanned = ordinaryArray(syslog?.servers).length > 0
+  const ntpPlanned = ordinaryArray(ntp?.servers).length > 0
+  return snmpPlanned || syslogPlanned || ntpPlanned ? 'planned' : 'unplanned'
+}
+
 function isSectionRequired(
   sectionId: string,
   candidatesCount: number,
   trust: TrustIndex | null,
   hasPlannedPorts: boolean | null,
+  telemetryState: TelemetrySectionState,
 ): boolean {
   if (sectionId === 'management-auth-ssh') return true
-  if (sectionId === 'snmp-syslog-ntp') return false
+  if (sectionId === 'snmp-syslog-ntp') return telemetryState === 'planned'
   if (DEVICE_L2_SECTIONS.has(sectionId)) return true
   if (PORT_L2_SECTIONS.has(sectionId)) {
     return hasPlannedPorts === null ? true : hasPlannedPorts || candidatesCount > 0
@@ -557,10 +580,13 @@ function deriveRequiredSections(
   sections: readonly AssemblySection[],
   trust: TrustIndex | null,
   hasPlannedPorts: boolean | null,
+  telemetryState: TelemetrySectionState,
 ): Set<string> {
   const required = new Set<string>()
   for (const section of sections) {
-    if (isSectionRequired(section.section_id, section.candidates.length, trust, hasPlannedPorts)) {
+    if (isSectionRequired(
+      section.section_id, section.candidates.length, trust, hasPlannedPorts, telemetryState,
+    )) {
       required.add(section.section_id)
     }
   }
@@ -736,6 +762,7 @@ export function validateAssembly(
 
   const sections = ordinaryArray(raw.sections) as AssemblySection[]
   const hasPlannedPorts = hasPlannedPortsForAssignment(binding)
+  const telemetryState = telemetryStateForAssignment(binding)
   const sectionIds = new Set<string>()
   const sectionById = new Map<string, AssemblySection>()
   const assemblyCandidateIds = new Set<string>()
@@ -846,7 +873,7 @@ export function validateAssembly(
       problems.push('assembly-section-counts')
     }
     const required = isSectionRequired(
-      section.section_id, candidates.length, trustIndex, hasPlannedPorts,
+      section.section_id, candidates.length, trustIndex, hasPlannedPorts, telemetryState,
     )
     if (section.required !== required) problems.push('assembly-required-section')
     if (required && section.status === 'NOT_APPLICABLE') {
@@ -855,8 +882,11 @@ export function validateAssembly(
     if (!required && section.status === 'VALIDATED_SECTION') {
       problems.push('assembly-section-status')
     }
-    if (section.status === 'NOT_IMPLEMENTED' &&
-      !NOT_IMPLEMENTED_SECTIONS.has(section.section_id)) {
+    if (section.status === 'NOT_IMPLEMENTED' && (
+      !NOT_IMPLEMENTED_SECTIONS.has(section.section_id) ||
+      (section.section_id === 'snmp-syslog-ntp' &&
+        telemetryState !== null && telemetryState !== 'unsupported')
+    )) {
       problems.push('assembly-section-status')
     }
     if (section.status === 'NOT_IMPLEMENTED' && candidates.length > 0) {
@@ -931,7 +961,9 @@ export function validateAssembly(
   }
   if (!sameSet(checkIds, CHECK_IDS)) problems.push('assembly-cross-check-set')
 
-  const derivedRequired = deriveRequiredSections(sections, trustIndex, hasPlannedPorts)
+  const derivedRequired = deriveRequiredSections(
+    sections, trustIndex, hasPlannedPorts, telemetryState,
+  )
   const requiredSections = sections.filter((section) => derivedRequired.has(section.section_id))
   const derivedStatus = derivedCompletenessStatus(requiredSections, checks)
   const derivedMissingSections = requiredSections

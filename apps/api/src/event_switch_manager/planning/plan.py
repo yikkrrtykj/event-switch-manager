@@ -127,6 +127,7 @@ def canonical_plan(plan: EventPlan) -> str:
     for record in document["assignments"]:
         for field in (
             "routing_enabled", "management_domain", "credential_reference",
+            "telemetry",
         ):
             if record.get(field) is None:
                 record.pop(field, None)

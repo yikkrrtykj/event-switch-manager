@@ -88,6 +88,7 @@ from .read_only_api import (
     require_event_or_404,
     verify_revision_binding,
 )
+from .telemetry_api import _build as _build_telemetry
 
 router = APIRouter(prefix="/api/v1/events/{event_id}")
 
@@ -368,11 +369,24 @@ def read_cisco_review_bundle(
     management_intent, management_document, management_report = (
         _build_management(revision, baseline, assignment_id, l2_intent=l2_intent)
     )
+    l3_device = next(
+        (item for item in l3_intent.devices
+         if item.identity.assignment_id == assignment_id),
+        None,
+    )
+    telemetry_intent, telemetry_document, telemetry_report = (
+        _build_telemetry(
+            revision, baseline, assignment_id,
+            l2_intent=l2_intent,
+            l3_device=l3_device,
+        )
+    )
     try:
         assembly = build_config_assembly(
             revision, l2_intent, l2_preview, l2_document, l2_report,
             l3_intent, l3_document, l3_report, assignment_id,
             management=management_intent,
+            telemetry=telemetry_intent,
         )
     except AssemblyInputError as exc:
         raise api_conflict(exc.reason_code, "assembly") from None
@@ -389,6 +403,9 @@ def read_cisco_review_bundle(
             management_document=management_document,
             management_report=management_report,
             assembly=assembly,
+            telemetry_intent=telemetry_intent,
+            telemetry_document=telemetry_document,
+            telemetry_report=telemetry_report,
         )
     except ReviewBundleError as exc:
         raise api_conflict(

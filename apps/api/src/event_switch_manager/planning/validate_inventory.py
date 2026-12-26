@@ -1,13 +1,124 @@
 import re
 from collections.abc import Mapping
+from ipaddress import IPv4Address
 from uuid import UUID
 
 from .addressing import Vlan
-from .inventory import LogicalInterface, PhysicalInterface, PortSettings
+from .inventory import (
+    EventDeviceAssignment,
+    LogicalInterface,
+    PhysicalInterface,
+    PortSettings,
+)
 from .validation import Validation
 
 MAX_HALF_DUPLEX_SPEED_MBPS = 1000
 STACK_PORT = re.compile(r"^[A-Za-z]+(\d+)/\d+/\d+(?:[:.]\d+)?$")
+_LIMITED_BROADCAST = IPv4Address("255.255.255.255")
+
+
+def _valid_unicast_ipv4(address: IPv4Address) -> bool:
+    return not (
+        address.is_unspecified
+        or address.is_multicast
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address == _LIMITED_BROADCAST
+    )
+
+
+def _check_telemetry_ips(
+    v: Validation, addresses: tuple[IPv4Address, ...], path: str, label: str,
+) -> None:
+    seen: set[IPv4Address] = set()
+    for j, addr in enumerate(addresses):
+        v.require(
+            _valid_unicast_ipv4(addr),
+            f"{path}.{j}", "telemetry_server_invalid",
+            f"Invalid {label} IPv4 address {addr}",
+        )
+        v.require(
+            addr not in seen,
+            f"{path}.{j}", "duplicate",
+            f"Duplicate {label} IPv4 address {addr}",
+        )
+        seen.add(addr)
+
+
+def _check_telemetry_credential(
+    v: Validation,
+    reference: str | None,
+    event_id: UUID,
+    path: str,
+    *,
+    required: bool,
+    reason: str,
+) -> None:
+    if reference is None:
+        if required:
+            v.error(path, "telemetry_credential_required", reason)
+        return
+    prefix, _, rest = reference.partition(":")
+    scope, _, opaque = rest.partition(":")
+    try:
+        scoped_event = UUID(scope)
+    except ValueError:
+        scoped_event = None
+    v.require(
+        prefix == "credref" and bool(opaque) and scoped_event == event_id,
+        path, "telemetry_credential_event_mismatch",
+        "Telemetry credential reference must belong to this event",
+    )
+
+
+def _check_telemetry(
+    v: Validation,
+    entry: EventDeviceAssignment,
+    path: str,
+    event_id: UUID,
+) -> None:
+    telemetry = entry.telemetry
+    if telemetry is None:
+        return
+    if telemetry.snmp is not None:
+        snmp = telemetry.snmp
+        _check_telemetry_ips(
+            v, snmp.trap_hosts, f"{path}.telemetry.snmp.trap_hosts", "SNMP trap host",
+        )
+        if snmp.enabled:
+            v.require(
+                bool(snmp.group_name),
+                f"{path}.telemetry.snmp.group_name", "telemetry_snmp_group_required",
+                "SNMPv3 group_name is required when SNMP is enabled",
+            )
+            v.require(
+                bool(snmp.username),
+                f"{path}.telemetry.snmp.username", "telemetry_snmp_username_required",
+                "SNMPv3 username is required when SNMP is enabled",
+            )
+        _check_telemetry_credential(
+            v, snmp.credential_reference, event_id,
+            f"{path}.telemetry.snmp.credential_reference",
+            required=snmp.enabled,
+            reason="SNMPv3 credential reference is required when SNMP is enabled",
+        )
+    if telemetry.syslog is not None:
+        _check_telemetry_ips(
+            v, telemetry.syslog.servers,
+            f"{path}.telemetry.syslog.servers", "Syslog server",
+        )
+    if telemetry.ntp is not None:
+        ntp = telemetry.ntp
+        _check_telemetry_ips(
+            v, ntp.servers, f"{path}.telemetry.ntp.servers", "NTP server",
+        )
+        _check_telemetry_credential(
+            v, ntp.credential_reference, event_id,
+            f"{path}.telemetry.ntp.credential_reference",
+            required=ntp.authentication_required,
+            reason="NTP credential reference is required when authentication is enabled",
+        )
 
 
 def check_port(v: Validation, settings: PortSettings, path: str, vlans: Mapping[int, Vlan]) -> None:
@@ -163,6 +274,7 @@ def check_inventory(v: Validation) -> None:
         if entry.software:
             v.index(f"{path}.software.capabilities", entry.software.capabilities,
                     lambda x: x.capability)
+        _check_telemetry(v, entry, path, p.event_id)
     v.index("stacks", p.stacks, lambda x: x.assignment_id)
     for i, stack in enumerate(p.stacks):
         path = f"stacks.{i}"
